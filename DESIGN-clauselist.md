@@ -261,47 +261,88 @@ table) and joins it, unindexed, to that table. ANALYZE of such a table gives
 no MCV list, as every key is unique, and eqjoinsel() falls back on
 1/max(nd1, nd2). On the test stand one such join was estimated at 29
 thousand rows instead of 1.9 million, and the plan chosen on that number
-sorted the whole input instead of hashing it.
+sorted the whole input instead of hashing it. In one logged run, three
+quarters of the equality conditions between a permanent table and a
+temporary table of at most 100 rows had no index usable on the temporary
+side (none at all, or the join column not leading).
 
-If P has no usable index and at most `scan_max_pages` pages
-(`RelationGetNumberOfBlocks`, not `relpages`, since such tables are often
-not analyzed), it is read once with `table_beginscan()` under
-`GetActiveSnapshot()`: the snapshot the planner runs under, so the pass sees
-what the query will see, including rows inserted earlier in the transaction.
-Without an active snapshot nothing is read. Simple conditions of the query on
+**When.** P has no usable index, is a temporary table of this session (or
+any table with `scan_permanent = on`), and has at most `scan_max_pages`
+pages by `RelationGetNumberOfBlocks()`. `relP->pages` is not used: for a
+table never vacuumed or analyzed it is the planner's guess of at least 10
+pages. There must be an active snapshot, and the session must not be in
+parallel mode (a temporary table cannot be read there). The join operator
+must pass `op_hashjoinable()` for P's type, which also checks the element
+types of arrays and records, and its equality and hash functions must be
+immutable (and equality strict).
+
+**Reading.** `table_beginscan_strat()` without a ring and without
+synchronized scanning, under `GetActiveSnapshot()`: the snapshot the
+planner runs under, so the pass sees what the query will see, including rows
+inserted earlier in the transaction. Simple conditions of the query on
 single columns of P (the same forms as the tests on M, and only on columns
 the user may read in full) are applied to the rows; other conditions are
-taken to be independent, as the planner takes them.
+taken to be independent, as the planner takes them. Every row is processed
+in a memory context reset after it. A key stored out of line (external
+TOAST) makes the pass give up, as does a set of more than 100000 distinct
+combinations.
 
-The pass builds a hash set of P's join-column combinations with their row
-counts, hashing with the left hash function of each join operator
-(`get_op_hash_functions()`); the MCV values of M are hashed with the right
-one and compared with the operator's function, as a hash join compares. All
-MCV values (or extended MCV items) that pass M's conditions are looked up;
-`max_probes` does not apply. With R the rows of P that pass its conditions:
+**Matching.** P's combinations go into a hash table with their row counts,
+hashed with the left hash function of each join operator; the MCV values of
+M are hashed with the right one and compared with the operator's function,
+as a hash join compares. Entries are deduplicated by their bytes, so values
+equal under the operator but stored differently (numeric 1.0 and 1.00,
+float -0 and 0) may be separate entries: a lookup adds up every entry of the
+chain that the operator calls equal. All MCV values (or extended MCV items)
+that pass M's conditions are looked up; `max_probes` does not apply, and
+extended MCV items are not merged (their frequencies add up in the lookups).
+
+**Formula.** Per row of M, the number of join rows is
 
 ```
-selectivity = sum over combinations v of P of  freq_M(v) * count_P(v) / R
-              / (selectivity of M's conditions on the join columns)
+J = sum over combinations v of P of  freq_M(v) * count_P(v)
 
 freq_M(v) = the MCV frequency of v, if the list has v and v passes M's conditions
-          = (avail - MCV mass passing) / (ndM - values passing - values excluded),
-            if v is outside the list and passes M's conditions on the join columns
+          = ftail, if v is outside the list and passes M's conditions on the join columns
           = 0 otherwise
 ```
 
-At most `ndM_rest` combinations of P can match the rest of M; if P has more,
-their rows count in proportion. As in the probe formula, the result is never
-less than if one row of P had a partner as frequent as the rarest MCV value
-(capped at 0.1), because M's statistics may be older than P. P with no
-qualifying rows is left to the core: it may be filled before execution. The
-skew rule of the multi-column path does not apply, since P's counts are
-exact, and P needs no statistics of its own.
+If M's conditions on the join columns are applied to P's values (same
+types), they already decide which tail values count, so `ftail` is the
+frequency of an average value of the rest of M without them:
+`(1 - nullfrac - MCV mass) / (ndM - MCV size)` per column, and in the group
+path the same under the conditions on non-group columns only. Otherwise
+`ftail = (avail - MCV mass passing) / (ndM - values passing - values
+excluded)`, as in the probe formula. At most that many tail combinations of
+P can match; if P has more, their rows count in proportion.
 
-Only operators with hash support qualify, and their equality and hash
-functions must be immutable (and the equality function strict). M's
-conditions on a join column are applied to P's values only if both columns
-have the same type, since the tests take M's type.
+The planner multiplies the selectivity by its own estimate of P's rows.
+For a temporary table that was never analyzed this is a guess from its size
+on disk (2550 rows for one page), far from the rows read. So
+
+```
+selectivity = J / (relP->tuples * selectivity of P's conditions applied in the pass)
+              / (selectivity of M's conditions on the join columns)
+```
+
+and the join size comes out right whatever the planner thinks of P. There is
+no floor: P's values are known, so a value outside the list is estimated by
+the tail term, not by a guess. P with no qualifying rows is left to the
+core: it may be filled before execution. The skew rule of the multi-column
+path does not apply, and P needs no statistics of its own.
+
+**Side effects and cost.** Reading a permanent table while planning counts
+as a sequential scan in the statistics views, takes a predicate lock under
+SERIALIZABLE even for a bare EXPLAIN, and may prune pages (and write WAL);
+hence `scan_permanent = off` by default. A temporary table of one page costs
+about 13 µs of planning per pair on an optimized build, most of it hashing
+M's MCV values through fmgr; a 16-page table of 3600 keys about 270 µs,
+hence the default of 4 pages. P is read again for every pair and
+orientation and for every subquery level (the result cache is per
+PlannerInfo); sharing one pass per relation and planner run, and hashing
+M's MCV list once, are left for later. A generic plan keeps the selectivity
+from P's contents at planning time: DML on a temporary table does not
+invalidate it.
 
 ## 5. Consistency
 
@@ -340,7 +381,8 @@ Known limits of the consistency:
 |---|---|---|
 | `pg_refjoinsel.clauselist` | on | use the detour (no effect if the patch failed) |
 | `pg_refjoinsel.multicolumn` | on | try the multi-column path |
-| `pg_refjoinsel.scan_max_pages` | 16 | read a probed side without a usable index if it has at most this many pages (0: never) |
+| `pg_refjoinsel.scan_max_pages` | 4 | read a probed side without a usable index if it has at most this many pages (0: never) |
+| `pg_refjoinsel.scan_permanent` | off | read permanent tables too, not only temporary ones |
 
 `pg_refjoinsel_detour_status()` (SQL, after `CREATE EXTENSION`) returns
 `installed`, `failure`, and this backend's counters `calls` (detour
@@ -359,7 +401,9 @@ pg_refjoinsel: m.a against a scan of p (N pages, R rows, V values): looked up L,
 
 For a scan, `NDP` is the exact number of distinct combinations among the
 rows that pass P's conditions, and `L` counts every MCV value or item of M
-that passes M's conditions.
+that passes M's conditions. At `client_min_messages = debug1`, a DEBUG line
+shows the rows read and the planner's estimate of them, the matched and
+tail parts, `ftail` and the result.
 
 ` (product)` after `NDM` means that no ndistinct statistics and no unique
 index gave the number, and it is the product of the per-column numbers.

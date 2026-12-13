@@ -37,6 +37,7 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/visibilitymap.h"
+#include "access/xact.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
@@ -137,7 +138,8 @@ static int	rjs_divisor_depth = 0;
 static bool rjs_enable = true;
 static int	rjs_max_probes = 32;
 static int	rjs_max_prefix_values = 4;
-static int	rjs_scan_max_pages = 16;
+static int	rjs_scan_max_pages = 4;
+static bool rjs_scan_permanent = false;
 static int	rjs_tail = RJS_TAIL_CONTAINMENT;
 static bool rjs_trace = false;
 static bool rjs_clauselist = true;
@@ -1647,9 +1649,17 @@ rjs_nullfrac(VariableStatData *vardata)
  * The pass uses the snapshot the planner runs under, so it sees what the
  * query will see, including rows inserted earlier in the same transaction.
  * The simple conditions of the query on P (see rjs_make_value_test) are
- * applied to the rows; the selectivity is then relative to the rows that pass
- * them, which is what the planner multiplies it with.
+ * applied to the rows.
+ *
+ * Reading a permanent table during planning has side effects that an index
+ * probe has only in part: it counts as a sequential scan in the statistics
+ * views, takes a predicate lock under SERIALIZABLE, and may prune pages.  So
+ * only temporary tables are read unless scan_permanent is on.
  */
+
+/* Give up reading P if it holds more distinct combinations than this */
+#define RJS_SCAN_MAX_ENTRIES 100000
+
 typedef struct RjsScanEntry
 {
 	struct RjsScanEntry *next;
@@ -1674,6 +1684,7 @@ typedef struct RjsScanSet
 	int			nentries;		/* distinct combinations without NULLs */
 	double		nrows;			/* rows that pass P's conditions */
 	BlockNumber nblocks;
+	List	   *applied;		/* RestrictInfos of P applied in the pass */
 } RjsScanSet;
 
 /* A simple condition of P on one of its columns */
@@ -1681,12 +1692,16 @@ typedef struct RjsColumnTest
 {
 	AttrNumber	attno;
 	RjsValueTest *test;
+	RestrictInfo *rinfo;
 } RjsColumnTest;
 
 /*
  * May P be read instead of probed through an index?  It must be an ordinary
- * table of this session (or a non-temporary one), not larger than
- * scan_max_pages, and there must be a snapshot to read it with.
+ * table, a temporary one of this session unless scan_permanent is on, of at
+ * most scan_max_pages pages, and there must be a snapshot to read it with.
+ * Nothing is read in parallel mode, where a temporary table cannot be
+ * accessed.  The size is the real one: for a table that was never vacuumed
+ * or analyzed, relP->pages is the planner's guess of at least 10 pages.
  */
 static bool
 rjs_scan_allowed(PlannerInfo *root, RelOptInfo *relP)
@@ -1695,12 +1710,16 @@ rjs_scan_allowed(PlannerInfo *root, RelOptInfo *relP)
 	bool		ok;
 
 	if (rjs_scan_max_pages <= 0 || !ActiveSnapshotSet() ||
-		!rjs_rel_is_probeable(root, relP))
+		IsInParallelMode() || !rjs_rel_is_probeable(root, relP))
 		return false;
 
 	/* The planner already holds a lock on the relation */
 	rel = table_open(planner_rt_fetch(relP->relid, root)->relid, NoLock);
-	ok = !RELATION_IS_OTHER_TEMP(rel) &&
+	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+		ok = !RELATION_IS_OTHER_TEMP(rel);
+	else
+		ok = rjs_scan_permanent;
+	ok = ok &&
 		RelationGetNumberOfBlocks(rel) <= (BlockNumber) rjs_scan_max_pages;
 	table_close(rel, NoLock);
 
@@ -1710,8 +1729,11 @@ rjs_scan_allowed(PlannerInfo *root, RelOptInfo *relP)
 /*
  * Set up the functions to hash and compare the values.  'opsP' are the join
  * operators in "P column op M value" form.  Only operators that can drive a
- * hash join qualify, and only with immutable functions: we call them on
- * values the query may never compare.
+ * hash join for these types qualify (op_hashjoinable() also checks the
+ * element types of arrays and records), and only with immutable functions:
+ * we call them on values the query may never compare.  The equality function
+ * must be strict; FunctionCall2Coll() raises an error if it still returns
+ * NULL for two non-null values.
  */
 static bool
 rjs_scan_prepare(RjsScanSet *set, Var **varsP, Oid *opsP, Oid *colls, int k)
@@ -1725,7 +1747,8 @@ rjs_scan_prepare(RjsScanSet *set, Var **varsP, Oid *opsP, Oid *colls, int k)
 		RegProcedure hashM;
 		RegProcedure eqproc = get_opcode(opsP[i]);
 
-		if (!get_op_hash_functions(opsP[i], &hashP, &hashM) ||
+		if (!op_hashjoinable(opsP[i], varsP[i]->vartype) ||
+			!get_op_hash_functions(opsP[i], &hashP, &hashM) ||
 			!OidIsValid(hashP) || !OidIsValid(hashM) ||
 			!OidIsValid(eqproc) ||
 			!func_strict(eqproc) ||
@@ -1760,32 +1783,50 @@ rjs_scan_hash(RjsScanSet *set, FmgrInfo *hashfns, Datum *values)
 	return h;
 }
 
-/*
- * Find the entry for a combination: of P values if 'from_m' is false, of M
- * values otherwise.  The equality function always takes the P value first.
- */
+/* The entry holding exactly these bytes of P values, if any */
 static RjsScanEntry *
-rjs_scan_find(RjsScanSet *set, uint32 h, Datum *values, bool from_m)
+rjs_scan_find_p(RjsScanSet *set, uint32 h, Datum *values)
 {
-	RjsScanEntry *e;
-
-	for (e = set->buckets[h & (set->nbuckets - 1)]; e != NULL; e = e->next)
+	for (RjsScanEntry *e = set->buckets[h & (set->nbuckets - 1)]; e != NULL;
+		 e = e->next)
 	{
 		bool		same = (e->hash == h);
 
 		for (int i = 0; i < set->k && same; i++)
-		{
-			if (from_m)
-				same = DatumGetBool(FunctionCall2Coll(&set->eq[i], set->colls[i],
-													  e->values[i], values[i]));
-			else
-				same = datumIsEqual(e->values[i], values[i],
-									set->typbyval[i], set->typlen[i]);
-		}
+			same = datumIsEqual(e->values[i], values[i],
+								set->typbyval[i], set->typlen[i]);
 		if (same)
 			return e;
 	}
 	return NULL;
+}
+
+/*
+ * Rows of P equal to a combination of M values under the join operators.
+ * Values that are equal but stored differently (1.0 and 1.00, -0 and +0) are
+ * separate entries, so every entry of the chain is tested; the ones that
+ * match are marked.  Returns -1 if none matches.
+ */
+static double
+rjs_scan_match_m(RjsScanSet *set, uint32 h, Datum *values)
+{
+	double		count = -1.0;
+
+	for (RjsScanEntry *e = set->buckets[h & (set->nbuckets - 1)]; e != NULL;
+		 e = e->next)
+	{
+		bool		same = (e->hash == h);
+
+		for (int i = 0; i < set->k && same; i++)
+			same = DatumGetBool(FunctionCall2Coll(&set->eq[i], set->colls[i],
+												  e->values[i], values[i]));
+		if (same)
+		{
+			count = Max(count, 0.0) + e->count;
+			e->matched = true;
+		}
+	}
+	return count;
 }
 
 static void
@@ -1854,6 +1895,7 @@ rjs_scan_tests(PlannerInfo *root, RelOptInfo *relP)
 		ctest = (RjsColumnTest *) palloc(sizeof(RjsColumnTest));
 		ctest->attno = var->varattno;
 		ctest->test = test;
+		ctest->rinfo = rinfo;
 		result = lappend(result, ctest);
 	}
 	return result;
@@ -1861,27 +1903,40 @@ rjs_scan_tests(PlannerInfo *root, RelOptInfo *relP)
 
 /*
  * Read P and collect its combinations of join column values.  Runs in the
- * caller's memory context, which should be a temporary one.
+ * caller's memory context, which should be a temporary one; every row is
+ * processed in a context of its own that is reset after it.  Returns false,
+ * with a reason, if P turns out not to be worth reading.
  */
-static void
-rjs_scan_build(PlannerInfo *root, RelOptInfo *relP, RjsScanSet *set)
+static bool
+rjs_scan_build(PlannerInfo *root, RelOptInfo *relP, RjsScanSet *set,
+			   const char **reason)
 {
 	List	   *tests = rjs_scan_tests(root, relP);
+	MemoryContext setcxt = CurrentMemoryContext;
+	MemoryContext rowcxt;
 	Relation	rel;
 	TableScanDesc scan;
 	TupleTableSlot *slot;
 	ListCell   *lc;
 	Datum		values[RJS_MAX_GROUP];
+	bool		ok = true;
+
+	foreach(lc, tests)
+		set->applied = lappend(set->applied, ((RjsColumnTest *) lfirst(lc))->rinfo);
 
 	set->nbuckets = 64;
 	set->buckets = (RjsScanEntry **) palloc0(sizeof(RjsScanEntry *) * set->nbuckets);
+	rowcxt = AllocSetContextCreate(setcxt, "pg_refjoinsel scan row",
+								   ALLOCSET_SMALL_SIZES);
 
 	rel = table_open(planner_rt_fetch(relP->relid, root)->relid, NoLock);
 	set->nblocks = RelationGetNumberOfBlocks(rel);
 	slot = table_slot_create(rel, NULL);
-	scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL);
+	/* No buffer ring and no synchronized scan: P is small */
+	scan = table_beginscan_strat(rel, GetActiveSnapshot(), 0, NULL,
+								 false, false);
 
-	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	while (ok && table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
 		bool		pass = true;
 		bool		hasnull = false;
@@ -1889,6 +1944,8 @@ rjs_scan_build(PlannerInfo *root, RelOptInfo *relP, RjsScanSet *set)
 		RjsScanEntry *e;
 
 		CHECK_FOR_INTERRUPTS();
+		MemoryContextReset(rowcxt);
+		MemoryContextSwitchTo(rowcxt);
 
 		foreach(lc, tests)
 		{
@@ -1904,26 +1961,47 @@ rjs_scan_build(PlannerInfo *root, RelOptInfo *relP, RjsScanSet *set)
 				break;
 			}
 		}
-		if (!pass)
-			continue;
-		set->nrows += 1.0;
+		if (pass)
+			set->nrows += 1.0;
 
-		for (int i = 0; i < set->k && !hasnull; i++)
+		for (int i = 0; i < set->k && pass && !hasnull; i++)
 			values[i] = slot_getattr(slot, set->attnos[i], &hasnull);
-		if (hasnull)
-			continue;
 
-		/* Compare and keep detoasted values: the slot's memory is reused */
-		for (int i = 0; i < set->k; i++)
+		if (pass && !hasnull)
 		{
-			if (set->typlen[i] == -1)
-				values[i] = PointerGetDatum(PG_DETOAST_DATUM(values[i]));
+			/*
+			 * Decompress inline values (short headers are fine for hashing and
+			 * comparing); the copy is made only for a new entry.
+			 */
+			for (int i = 0; i < set->k; i++)
+			{
+				if (set->typlen[i] != -1)
+					continue;
+				if (VARATT_IS_EXTERNAL(DatumGetPointer(values[i])))
+				{
+					/* Keys that big are not worth fetching while planning */
+					*reason = "the table read instead of an index has keys stored out of line";
+					ok = false;
+					break;
+				}
+				values[i] = PointerGetDatum(PG_DETOAST_DATUM_PACKED(values[i]));
+			}
 		}
 
+		MemoryContextSwitchTo(setcxt);
+		if (!ok || !pass || hasnull)
+			continue;
+
 		h = rjs_scan_hash(set, set->hashP, values);
-		e = rjs_scan_find(set, h, values, false);
+		e = rjs_scan_find_p(set, h, values);
 		if (e == NULL)
 		{
+			if (set->nentries >= RJS_SCAN_MAX_ENTRIES)
+			{
+				*reason = "the table read instead of an index has too many distinct keys";
+				ok = false;
+				break;
+			}
 			e = (RjsScanEntry *) palloc(offsetof(RjsScanEntry, values) +
 										sizeof(Datum) * set->k);
 			e->hash = h;
@@ -1940,9 +2018,13 @@ rjs_scan_build(PlannerInfo *root, RelOptInfo *relP, RjsScanSet *set)
 		e->count += 1.0;
 	}
 
+	MemoryContextSwitchTo(setcxt);
 	table_endscan(scan);
 	ExecDropSingleTupleTableSlot(slot);
 	table_close(rel, NoLock);
+	MemoryContextDelete(rowcxt);
+
+	return ok;
 }
 
 /* What the pass over P found, for the trace */
@@ -1959,24 +2041,28 @@ typedef struct RjsScanResult
 /*
  * Selectivity of the join from a pass over P.
  *
- * 'mvalues' holds 'nm' distinct MCV values of M (k datums each) that pass
- * M's conditions, with their frequencies 'mfreqs' summing to 'mass'.  The
- * join selectivity is the sum over the combinations v of P of
+ * 'mvalues' holds 'nm' MCV values of M (k datums each) that pass M's
+ * conditions, with their frequencies 'mfreqs'.  The number of join rows per
+ * row of M is the sum over the combinations v of P of
  *
- *	   freqM(v) * count_P(v) / rows_P
+ *	   freqM(v) * count_P(v)
  *
- * where freqM(v) is v's MCV frequency if the list has v, and otherwise the
- * frequency of an average value of the rest of M: (avail - mass) spread over
- * the ndM_rest values outside the list.  A combination of P that fails a
- * condition of M on a join column ('mtests[i]', RjsValueTest per column)
- * cannot reach the join (the caller passes NIL for a column whose type
- * differs between the sides: the tests take M's type).  At most ndM_rest
- * combinations of P can match the
- * rest of M; if P has more, their rows count in proportion.
+ * where freqM(v) is v's MCV frequency if the list has v, and otherwise
+ * 'ftail', the frequency the caller works out for a value outside the list.
+ * A combination of P that fails a condition of M on a join column
+ * ('mtests[i]', RjsValueTest per column) cannot reach the join; the caller
+ * passes NIL for a column whose type differs between the sides, since the
+ * tests take M's type, and then folds those conditions into 'ftail'.  At most
+ * 'ndtail' combinations of P can match values outside the list; if P has
+ * more, their rows count in proportion.
  *
- * As in rjs_compute_selectivity, the statistics of M may be older than P, so
- * the result is never taken to be less than if one row of P had a partner as
- * frequent as the rarest value of the list (capped at RJS_MAX_FLOOR).
+ * The planner multiplies the selectivity by its own estimate of P's rows,
+ * which for a table that was never analyzed is a guess from its size on disk.
+ * So the sum is divided by that estimate (the planner's tuples times its
+ * selectivity of the conditions applied in the pass), not by the rows read:
+ * the join size then comes out right whatever the planner thinks of P.  Other
+ * conditions of P are taken to be independent of the join columns, as the
+ * planner takes them; they are in both its estimate and the join size.
  *
  * 'divisor' cancels the conditions of M on the join columns, which the
  * planner applies to M's row count itself.
@@ -1984,9 +2070,9 @@ typedef struct RjsScanResult
 static bool
 rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 					 Oid *opsP, Oid *colls, int k,
-					 Datum *mvalues, float4 *mfreqs, int nm, double mass,
-					 List **mtests, double avail, double ndM_rest,
-					 double minfreq, Selectivity divisor,
+					 Datum *mvalues, float4 *mfreqs, int nm,
+					 List **mtests, double ftail, double ndtail,
+					 Selectivity divisor,
 					 Selectivity *selec, RjsScanResult *res,
 					 const char **reason)
 {
@@ -1995,8 +2081,7 @@ rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 	MemoryContext oldcxt;
 	double		matched = 0.0;
 	double		tailrows = 0.0;
-	double		ftail;
-	double		F;
+	double		rowsP;
 	bool		ok = false;
 
 	memset(res, 0, sizeof(RjsScanResult));
@@ -2012,7 +2097,8 @@ rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 		goto done;
 	}
 
-	rjs_scan_build(root, relP, &set);
+	if (!rjs_scan_build(root, relP, &set, reason))
+		goto done;
 	res->nrows = set.nrows;
 	res->nentries = set.nentries;
 	res->nblocks = set.nblocks;
@@ -2025,17 +2111,17 @@ rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 
 	for (int j = 0; j < nm; j++)
 	{
-		Datum	   *v = &mvalues[j * k];
-		RjsScanEntry *e;
+		double		count;
 
 		CHECK_FOR_INTERRUPTS();
 		res->nlooked++;
-		e = rjs_scan_find(&set, rjs_scan_hash(&set, set.hashM, v), v, true);
-		if (e == NULL)
+		count = rjs_scan_match_m(&set,
+								 rjs_scan_hash(&set, set.hashM, &mvalues[j * k]),
+								 &mvalues[j * k]);
+		if (count < 0.0)
 			continue;
 		res->nfound++;
-		matched += mfreqs[j] * e->count;
-		e->matched = true;
+		matched += mfreqs[j] * count;
 	}
 
 	for (int b = 0; b < set.nbuckets; b++)
@@ -2067,23 +2153,24 @@ rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 		}
 	}
 
-	ndM_rest = Max(ndM_rest, 1.0);
-	if (res->ntail > ndM_rest)
-		tailrows *= ndM_rest / res->ntail;
-	ftail = Max(avail - mass, 0.0) / ndM_rest;
+	ndtail = Max(ndtail, 1.0);
+	if (res->ntail > ndtail)
+		tailrows *= ndtail / res->ntail;
 
-	F = (matched + ftail * tailrows) / set.nrows;
-	if (res->nfound + res->ntail > 0)
-		F = Max(F, Min(minfreq, RJS_MAX_FLOOR) / set.nrows);
+	/* The planner's estimate of P's rows that pass the conditions applied */
+	rowsP = relP->tuples;
+	if (set.applied != NIL)
+		rowsP *= clauselist_selectivity(root, set.applied, 0, JOIN_INNER, NULL);
+	rowsP = Max(rowsP, 1.0);
 
-	*selec = F;
+	*selec = (matched + Max(ftail, 0.0) * tailrows) / rowsP;
 	if (divisor > 0.0)
 		*selec /= divisor;
 	CLAMP_PROBABILITY(*selec);
 
-	elog(DEBUG1, "pg_refjoinsel: scan inputs: rows %g combinations %d looked %d found %d tail %d matched %g tailrows %g avail %g mass %g ndM_rest %g divisor %g selec %g",
-		 set.nrows, set.nentries, res->nlooked, res->nfound, res->ntail,
-		 matched, tailrows, avail, mass, ndM_rest, divisor, *selec);
+	elog(DEBUG1, "pg_refjoinsel: scan inputs: rows %g (planner %g) combinations %d looked %d found %d tail %d matched %g tailrows %g ftail %g ndtail %g divisor %g selec %g",
+		 set.nrows, rowsP, set.nentries, res->nlooked, res->nfound, res->ntail,
+		 matched, tailrows, ftail, ndtail, divisor, *selec);
 	ok = true;
 
 done:
@@ -2264,6 +2351,8 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 		List	   *mtests = NIL;
 		RjsScanResult sres;
 		double		mass = 0.0;
+		double		ftail;
+		double		ndtail;
 
 		pvalues = (Datum *) palloc(sizeof(Datum) * sslot.nvalues);
 		pfreqs = (float4 *) palloc(sizeof(float4) * sslot.nvalues);
@@ -2277,21 +2366,44 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 		}
 		for (int i = 0; i < npass; i++)
 			mass += pfreqs[i];
-		avail = 1.0 - rjs_nullfrac(vardataM);
-		if (filter.have_same)
-			avail = Min(filter.same_sel, Max(avail - filter.mass_excluded, 0.0));
-		avail = Max(avail, mass);
 		if (varP->vartype != varM->vartype)
+		{
+			list_free(mtests);
 			mtests = NIL;
+		}
+
+		if (mtests != NIL)
+		{
+			/*
+			 * P's values outside the list are tested against M's conditions
+			 * themselves, so each one that passes stands for an average
+			 * value of the rest of M, conditions or not.
+			 */
+			double		mcvmass = 0.0;
+
+			for (int i = 0; i < sslot.nvalues; i++)
+				mcvmass += sslot.numbers[i];
+			ndtail = Max(ndM - sslot.nvalues, 1.0);
+			ftail = Max(1.0 - rjs_nullfrac(vardataM) - mcvmass, 0.0) / ndtail;
+		}
+		else
+		{
+			/* The rest of M that passes its conditions, spread evenly */
+			avail = 1.0 - rjs_nullfrac(vardataM);
+			if (filter.have_same)
+				avail = Min(filter.same_sel,
+							Max(avail - filter.mass_excluded, 0.0));
+			ndtail = Max(ndM - npass - nexcluded, 1.0);
+			ftail = Max(avail - mass, 0.0) / ndtail;
+		}
 
 		applied = rjs_scan_selectivity(root, vardataP->rel, &varP, &opnoP,
 									   &collation, 1,
-									   pvalues, pfreqs, npass, mass,
-									   &mtests, avail,
-									   ndM - npass - nexcluded,
-									   sslot.numbers[sslot.nvalues - 1],
+									   pvalues, pfreqs, npass,
+									   &mtests, ftail, ndtail,
 									   filter.have_same ? filter.same_sel : 1.0,
 									   selec, &sres, &reason);
+		list_free(mtests);
 		if (applied && rjs_trace)
 		{
 			Oid			relM = planner_rt_fetch(varM->varno, root)->relid;
@@ -3024,6 +3136,8 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	bool		have_index;
 	bool		use_scan;
 	int			limit;
+	double		mass_ng = 0.0;	/* MCV mass passing the non-group tests */
+	int			n_ng = 0;		/* ... and the number of such items */
 
 	for (int i = 0; i < k; i++)
 	{
@@ -3223,7 +3337,8 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	 * Select the items to probe, most frequent first.  Once max_probes
 	 * distinct values are chosen, the remaining items of the window are
 	 * still scanned, but only to merge into values already chosen.  A pass
-	 * over P looks every item up: there is no per-value cost to limit.
+	 * over P looks every item up and needs no merging: the frequencies of
+	 * items that differ only in other columns add up in the lookups anyway.
 	 */
 	limit = use_scan ? mcv->nitems : rjs_max_probes;
 	pvalues = (Datum *) palloc(sizeof(Datum) * limit * k);
@@ -3258,16 +3373,33 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 				group_fail |= !itest->nongroup;
 			}
 		}
+		if (!pass && !group_fail)
+		{
+			/* Fails only conditions on other columns */
+			mass_excluded += item->frequency;
+			continue;
+		}
+		mass_ng += item->frequency;
+		n_ng++;
 		if (!pass)
 		{
 			mass_excluded += item->frequency;
-			if (group_fail && nout < limit)
+			if (nout < limit)
 				nexcluded++;
 			continue;
 		}
 		mass_passing += item->frequency;
 
 		CHECK_FOR_INTERRUPTS();
+
+		if (use_scan)
+		{
+			for (int i = 0; i < k; i++)
+				pvalues[nout * k + i] = item->values[dimM[i]];
+			pfreqs[nout] = item->frequency;
+			nout++;
+			continue;
+		}
 
 		/*
 		 * Items that differ only in other columns are one value for us.  If
@@ -3364,26 +3496,66 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	{
 		List	   *mtests[RJS_MAX_GROUP];
 		RjsScanResult sres;
+		bool		have_mtests = false;
+		bool		all_mtests = true;
+		double		ftail;
+		double		ndtail;
 
-		/* M's conditions on a join column also hold for P's value of it */
+		/*
+		 * M's conditions on a join column also hold for P's value of it, if
+		 * the types agree (the tests take M's type).
+		 */
 		for (int i = 0; i < k; i++)
 		{
 			mtests[i] = NIL;
-			if (varsP[i]->vartype != varsM[i]->vartype)
-				continue;
 			foreach(lc, tests)
 			{
 				RjsItemTest *itest = (RjsItemTest *) lfirst(lc);
 
-				if (itest->dim == dimM[i])
+				if (itest->dim != dimM[i])
+					continue;
+				if (varsP[i]->vartype != varsM[i]->vartype)
+					all_mtests = false;
+				else
+				{
 					mtests[i] = lappend(mtests[i], itest->test);
+					have_mtests = true;
+				}
 			}
+		}
+		if (!all_mtests)
+		{
+			for (int i = 0; i < k; i++)
+				mtests[i] = NIL;
+			have_mtests = false;
+		}
+
+		if (have_mtests)
+		{
+			/*
+			 * P's values outside the list are tested against M's conditions
+			 * on the join columns themselves: each one that passes stands for
+			 * an average value of the rest of M under the other conditions
+			 * only.  The items are not merged here, so n_ng may count a
+			 * combination more than once when the statistics object has more
+			 * columns than the group; that only lowers ndtail a little.
+			 */
+			double		avail_ng = (1.0 - nullM) *
+				(tested_nongroup != NIL ? nongroup_sel : 1.0);
+
+			avail_ng = Max(avail_ng, mass_ng);
+			ndtail = Max(ndMeff - n_ng, 1.0);
+			ftail = Max(avail_ng - mass_ng, 0.0) / ndtail;
+		}
+		else
+		{
+			ndtail = Max(ndMeff - nout - nexcluded, 1.0);
+			ftail = Max(avail - mass_passing, 0.0) / ndtail;
 		}
 
 		if (!rjs_scan_selectivity(root, relP, varsP, opsP, colls, k,
-								  pvalues, pfreqs, nout, mass_passing,
-								  mtests, avail,
-								  ndMeff - nout - nexcluded, minfreq,
+								  pvalues, pfreqs, nout,
+								  mtests, ftail, ndtail,
 								  tested != NIL ? same_sel : 1.0,
 								  &res->selec, &sres, reason))
 			return false;
@@ -4018,15 +4190,26 @@ _PG_init(void)
 							NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pg_refjoinsel.scan_max_pages",
-							"Largest table that is read instead of probed when it has no usable index.",
+							"Largest table, in pages, that is read instead of probed when it has no usable index.",
 							"Every MCV value is then looked up in the values the table holds. "
 							"Zero disables reading.",
 							&rjs_scan_max_pages,
-							16,
-							0, 131072,
+							4,
+							0, 1024,
 							PGC_USERSET,
-							GUC_UNIT_BLOCKS,
+							0,
 							NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pg_refjoinsel.scan_permanent",
+							 "Allows reading a permanent table, not only a temporary one, instead of probing it.",
+							 "Reading a permanent table while planning counts as a sequential scan "
+							 "in the statistics, takes a predicate lock under SERIALIZABLE and may "
+							 "prune pages.",
+							 &rjs_scan_permanent,
+							 false,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
 
 	DefineCustomEnumVariable("pg_refjoinsel.tail",
 							 "How to estimate the values that were not probed.",

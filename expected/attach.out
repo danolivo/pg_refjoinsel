@@ -1157,10 +1157,11 @@ SELECT name, setting, min_val, max_val, enumvals, context, vartype
  pg_refjoinsel.max_prefix_values | 4           | 0       | 64      |                           | user    | integer
  pg_refjoinsel.max_probes        | 32          | 0       | 1000    |                           | user    | integer
  pg_refjoinsel.multicolumn       | on          |         |         |                           | user    | bool
- pg_refjoinsel.scan_max_pages    | 0           | 0       | 131072  |                           | user    | integer
+ pg_refjoinsel.scan_max_pages    | 0           | 0       | 1024    |                           | user    | integer
+ pg_refjoinsel.scan_permanent    | off         |         |         |                           | user    | bool
  pg_refjoinsel.tail              | containment |         |         | {containment,extrapolate} | user    | enum
  pg_refjoinsel.trace             | off         |         |         |                           | user    | bool
-(8 rows)
+(9 rows)
 
 SET pg_refjoinsel.max_probes = -1;
 ERROR:  -1 is outside the valid range for parameter "pg_refjoinsel.max_probes" (0 .. 1000)

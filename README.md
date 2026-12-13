@@ -183,18 +183,25 @@ the list to the original function.
   described above, as if its operator were attached. This also covers a
   relation joined to several others in one step (`r.a = s.a AND r.b =
   t.b`).
-* **Small probed side without an index.** If the probed side has no usable
-  index but at most `pg_refjoinsel.scan_max_pages` pages (16 by default),
-  both paths read it once instead, under the planner's snapshot, applying
-  the query's simple conditions on it. Every MCV value (or MCV item) of the
-  other side is then looked up in the values the table holds, with the hash
-  and equality functions of the join operator, as a hash join would. The
-  selectivity is `sum(freq_M(v) * count_P(v)) / rows_P` over the values of
-  the small table, a value outside the MCV list counting as an average value
-  of the rest of M. This is the shape of a temporary table filled with a few
-  dozen keys and joined, unindexed, to a large table whose frequent values
-  those keys are; the core falls back on `1/max(nd1, nd2)` there and can be
-  off by orders of magnitude. The operator must support hashing.
+* **Small probed side without an index.** If the probed side is a
+  temporary table of the session with no usable index and at most
+  `pg_refjoinsel.scan_max_pages` pages (4 by default), both paths read it
+  once instead, under the planner's snapshot, applying the query's simple
+  conditions on it. Every MCV value (or MCV item) of the other side is then
+  looked up in the values the table holds, with the hash and equality
+  functions of the join operator, as a hash join would. The number of join
+  rows per row of M is `sum(freq_M(v) * count_P(v))` over the values of the
+  small table, a value outside the MCV list counting as an average value of
+  the rest of M; it is divided by the planner's own estimate of the small
+  table's rows, so the join size is right even if that table was never
+  analyzed. This is the shape of a temporary table filled with a few dozen
+  keys and joined, unindexed, to a large table whose frequent values those
+  keys are; the core falls back on `1/max(nd1, nd2)` there and can be off
+  by orders of magnitude. The operator must support hashing for the column
+  types. Permanent tables are read only with
+  `pg_refjoinsel.scan_permanent = on`: reading one while planning counts as
+  a sequential scan in `pg_stat_user_tables`, takes a predicate lock under
+  `SERIALIZABLE` (even for a bare `EXPLAIN`) and may prune pages.
 
 The same number is used for the size of the join and for the rows of a
 parameterized inner scan, so the two agree. Create the statistics as `(mcv,
@@ -210,7 +217,8 @@ postmaster, inherited by every backend), `session_preload_libraries` or
 |---|---|---|
 | `pg_refjoinsel.clauselist` | `on` | Use the clause-list interception. |
 | `pg_refjoinsel.multicolumn` | `on` | Try the multi-column path for groups of clauses. |
-| `pg_refjoinsel.scan_max_pages` | `16` | Largest probed table that is read instead when it has no usable index. `0` disables reading. |
+| `pg_refjoinsel.scan_max_pages` | `4` | Largest probed table, in pages, that is read instead when it has no usable index. `0` disables reading. |
+| `pg_refjoinsel.scan_permanent` | `off` | Also read permanent tables, not only temporary ones. |
 
 **This is a prototype for test systems.** It rewrites machine code of the
 running server. **Never put a breakpoint or a uprobe (gdb, `perf probe`,
