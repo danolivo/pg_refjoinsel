@@ -13,7 +13,8 @@ setup
         RETURN decode(lpad(to_hex(n), 4, '0'), 'hex');
     -- plan a query with the trace on and show nothing but the trace
     CREATE PROCEDURE iso_trace(query text)
-        LANGUAGE plpgsql SET pg_refjoinsel.trace = on AS
+        LANGUAGE plpgsql SET pg_refjoinsel.trace = on
+        SET pg_refjoinsel.scan_max_pages = 0 AS
         'BEGIN EXECUTE ''EXPLAIN '' || query; END';
     -- iso_fact.x: three frequent values, k(1), k(2), k(3), and 20 unique ones
     CREATE TABLE iso_fact (x bytea) WITH (autovacuum_enabled = off);

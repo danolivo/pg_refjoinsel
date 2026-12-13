@@ -30,6 +30,7 @@ ANALYZE m, p;
 -- (Nothing here calls into the library: no operator is attached.)
 --
 \c
+SET pg_refjoinsel.scan_max_pages = 0;
 SET search_path = rjs, public;
 SELECT chk('SELECT * FROM m JOIN p ON m.a = p.x AND m.b = p.y', 2) AS not_loaded;
  not_loaded 
@@ -582,6 +583,7 @@ SELECT pg_refjoinsel_attach('=(integer,integer)');
 (1 row)
 
 \c
+SET pg_refjoinsel.scan_max_pages = 0;
 SET search_path = rjs, public;
 \set VERBOSITY terse
 SELECT chk('SELECT * FROM m JOIN p ON m.a = p.x AND m.b = p.y', 3) AS first_planning;

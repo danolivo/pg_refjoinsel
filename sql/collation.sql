@@ -20,6 +20,7 @@ DROP DATABASE IF EXISTS regress_rjs_utf8;
 RESET client_min_messages;
 CREATE DATABASE regress_rjs_utf8 TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C';
 \c regress_rjs_utf8
+SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.clauselist = off;
 \set VERBOSITY terse
 CREATE EXTENSION pg_refjoinsel;
@@ -113,6 +114,7 @@ CALL trace('SELECT * FROM fact f JOIN dim_tag d ON f.x = d.y WHERE d.tag_c = ''A
 SELECT pg_refjoinsel_detach_all();
 
 \c :regression_db
+SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.clauselist = off;
 DROP DATABASE regress_rjs_utf8;
 SELECT count(*) AS operators_left_attached

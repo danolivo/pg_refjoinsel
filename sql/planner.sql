@@ -16,6 +16,7 @@
 --   k(n)                 two-byte bytea key number n
 -- Messages are shown in terse form (no CONTEXT lines).
 \set ECHO none
+SET pg_refjoinsel.scan_max_pages = 0;
 -- these tests cover the operator estimators; the detour has tests of its own
 SET pg_refjoinsel.clauselist = off;
 SET client_min_messages = warning;

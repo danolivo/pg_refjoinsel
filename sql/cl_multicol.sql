@@ -28,6 +28,7 @@
 -- are exact.
 --
 \set ECHO none
+SET pg_refjoinsel.scan_max_pages = 0;
 SET client_min_messages = warning;
 DO $$
 DECLARE
