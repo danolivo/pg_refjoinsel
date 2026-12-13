@@ -8,7 +8,7 @@
 -- regression database.  The test therefore runs in a UTF8 database of its
 -- own.  Without ICU it is skipped (see collation_1.out).
 --
-SELECT count(*) > 0 AS have_icu FROM pg_collation WHERE collprovider = 'i' \gset
+SELECT count(*) > 0 AS have_icu FROM pg_collation WHERE collprovider = 'i' AND collname LIKE '%-x-icu' \gset
 \if :have_icu
 \else
 \quit

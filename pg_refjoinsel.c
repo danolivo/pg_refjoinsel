@@ -2133,7 +2133,24 @@ rjs_joint_ndistinct(PlannerInfo *root, RelOptInfo *rel, bool inh,
 					bms_is_member(index->indexkeys[j], attrs);
 			if (inside)
 			{
-				*result = Max(rel->tuples, 1.0);
+				/* Rows with a NULL key are not one of the distinct values */
+				double		notnull = 1.0;
+
+				for (int j = 0; j < index->nkeycolumns; j++)
+				{
+					Var		   *keyvar = NULL;
+					VariableStatData vardata;
+
+					for (int i = 0; i < k; i++)
+					{
+						if (vars[i]->varattno == index->indexkeys[j])
+							keyvar = vars[i];
+					}
+					examine_variable(root, (Node *) keyvar, 0, &vardata);
+					notnull *= 1.0 - rjs_nullfrac(&vardata);
+					ReleaseVariableStats(vardata);
+				}
+				*result = Max(rel->tuples * notnull, 1.0);
 				return true;
 			}
 		}
@@ -2302,7 +2319,7 @@ rjs_item_passes(RjsValueTest *test, Datum value, bool isnull)
 typedef struct RjsGroupResult
 {
 	Selectivity selec;
-	double		coverage;		/* total frequency of M's MCV list */
+	double		measured;		/* share of M's qualifying rows the MCV list covers */
 	Oid			statoid;
 	Oid			indexoid;
 	int			nprobed;
@@ -2355,7 +2372,7 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	int			nexcluded = 0;
 	double		mass_excluded = 0.0;
 	double		mass_passing = 0.0;
-	double		coverage = 0.0;
+	Selectivity notnull_sel;
 	int			nexam;
 	double		minfreq;
 	RjsProbe	probe;
@@ -2522,8 +2539,6 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	}
 	for (int i = 0; i < k; i++)
 		get_typlenbyval(mcv->types[dimM[i]], &typlen[i], &typbyval[i]);
-	for (uint32 it = 0; it < mcv->nitems; it++)
-		coverage += mcv->items[it].frequency;
 
 	/*
 	 * Select the items to probe, most frequent first.  Once max_probes
@@ -2542,16 +2557,13 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 
 		/*
 		 * A NULL in a join column has no partner.  Its mass is already out
-		 * of 'avail' through nullM, so it is not counted as excluded.
+		 * of 'avail', and NULL is not one of the ndM distinct values, so it
+		 * is not counted as excluded at all.
 		 */
 		for (int i = 0; i < k && pass; i++)
 			pass = !item->isnull[dimM[i]];
 		if (!pass)
-		{
-			if (nout < rjs_max_probes)
-				nexcluded++;
 			continue;
-		}
 
 		foreach(lc, tests)
 		{
@@ -2620,7 +2632,36 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	 */
 	avail = 1.0 - nullM;
 	if (tested != NIL)
-		avail = Min(same_sel, Max(avail - mass_excluded, 0.0));
+	{
+		/*
+		 * The rows that pass the tests and have no NULL in a join column.
+		 * A test on a join column already rejects its NULLs (or accepts
+		 * only NULLs, which cannot join), so IS NOT NULL is added only for
+		 * the join columns without a test.
+		 */
+		List	   *quals = list_copy(tested);
+
+		for (int i = 0; i < k; i++)
+		{
+			NullTest   *nt;
+			bool		has_test = false;
+
+			foreach(lc, tests)
+				has_test |= ((RjsItemTest *) lfirst(lc))->dim == dimM[i];
+			if (has_test)
+				continue;
+
+			nt = makeNode(NullTest);
+
+			nt->arg = (Expr *) varsM[i];
+			nt->nulltesttype = IS_NOT_NULL;
+			nt->argisrow = false;
+			nt->location = -1;
+			quals = lappend(quals, nt);
+		}
+		notnull_sel = clauselist_selectivity(root, quals, 0, JOIN_INNER, NULL);
+		avail = Min(notnull_sel, Max(avail - mass_excluded, 0.0));
+	}
 	avail = Max(avail, mass_passing);
 	ndMeff = tested_nongroup != NIL ?
 		rjs_subset_ndistinct(ndM, relM->tuples, nongroup_sel) : ndM;
@@ -2629,7 +2670,13 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	res->selec = rjs_compute_selectivity(&probe, minfreq, ndMeff, avail,
 										 ndP, ndPc, ndPc, nullP,
 										 tested != NIL ? same_sel : 1.0);
-	res->coverage = coverage;
+
+	/*
+	 * Not more than if every row of M found a partner: avail can be raised
+	 * to the MCV mass, which may exceed the planner's estimate of M.
+	 */
+	res->selec = Min(res->selec, (1.0 - nullP) / Max(ndPc, 1.0));
+	res->measured = avail > 0.0 ? Min(mass_passing / avail, 1.0) : 0.0;
 	res->statoid = stat->statOid;
 	res->indexoid = plan.index->indexoid;
 	res->nprobed = probe.nprobed;
@@ -2637,10 +2684,10 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	res->ndM = ndMeff;
 	res->ndP = ndP;
 
-	elog(DEBUG1, "pg_refjoinsel: group inputs: mass_probed %g mass_found %g nexcluded %d mass_excluded %g mass_passing %g same_sel %g nongroup_sel %g avail %g minfreq %g ndM %g ndP %g ndPc %g nullP %g selec %g",
+	elog(DEBUG1, "pg_refjoinsel: group inputs: mass_probed %g mass_found %g nexcluded %d mass_excluded %g mass_passing %g same_sel %g nongroup_sel %g avail %g minfreq %g ndM %g ndP %g ndPc %g nullP %g measured %g selec %g",
 		 probe.mass_probed, probe.mass_found, probe.nexcluded, mass_excluded,
 		 mass_passing, same_sel, nongroup_sel, avail, minfreq, ndMeff, ndP,
-		 ndPc, nullP, res->selec);
+		 ndPc, nullP, res->measured, res->selec);
 
 	return true;
 }
@@ -2648,8 +2695,8 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 /*
  * Try the multi-column path for a group of k clauses between the same two
  * relations.  If it applies in both orientations, the one whose MCV list
- * covers more of its relation wins, so that the result does not depend on
- * the order of the relations in the query.
+ * measures more of the rows that can reach the join wins, so that the
+ * result does not depend on the order of the relations in the query.
  */
 static bool
 rjs_group_compute(PlannerInfo *root, RjsCand *cands, int k,
@@ -2706,14 +2753,19 @@ rjs_group_compute(PlannerInfo *root, RjsCand *cands, int k,
 
 		if (ok1 && ok2)
 		{
-			Oid			relid1 = planner_rt_fetch(vars1[0]->varno, root)->relid;
-			Oid			relid2 = planner_rt_fetch(vars2[0]->varno, root)->relid;
-
-			if (res1.coverage > res2.coverage ||
-				(res1.coverage == res2.coverage && relid1 <= relid2))
+			/*
+			 * The side whose MCV list measures the larger share of its rows
+			 * that can reach the join wins.  On a tie (a self-join through
+			 * the same statistics, typically) neither order may be
+			 * preferred: take the geometric mean.
+			 */
+			if (fabs(res1.measured - res2.measured) < 1e-9)
+			{
+				res1.selec = sqrt(res1.selec * res2.selec);
 				best = &res1;
+			}
 			else
-				best = &res2;
+				best = res1.measured > res2.measured ? &res1 : &res2;
 		}
 		else if (ok1)
 			best = &res1;
