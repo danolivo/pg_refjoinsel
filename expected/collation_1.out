@@ -1,0 +1,14 @@
+--
+-- collation: non-deterministic collations.  Two different strings may be
+-- equal under such a collation, so looking single values up and adding their
+-- frequencies would be wrong; the refinement must not apply.
+--
+-- ICU collations cannot be created in a database with the SQL_ASCII
+-- encoding, which is what a cluster initialized with --locale=C gives the
+-- regression database.  The test therefore runs in a UTF8 database of its
+-- own.  Without ICU it is skipped (see collation_1.out).
+--
+SELECT count(*) > 0 AS have_icu FROM pg_collation WHERE collprovider = 'i' \gset
+\if :have_icu
+\else
+\quit

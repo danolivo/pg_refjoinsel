@@ -1,0 +1,436 @@
+--
+-- joins: join types and clause shapes.  Semi and anti joins, outer joins
+-- above other outer joins, clauses that are not "column = column", and
+-- constructs that reach the estimators through other paths (IS DISTINCT
+-- FROM, IN lists, OR, row comparisons).
+--
+-- Start from a known state even if an earlier test file failed half-way,
+-- then create the extension (in schema public), the schema rjs for the test
+-- objects, and the helpers:
+--   CALL trace(query)    plans the query with pg_refjoinsel.trace = on
+--   est(query)           row estimate of the top plan node
+--   explain_rows(query)  EXPLAIN with the row estimate of every node
+--   plan_cost(query), plan_cost_disabled(query)  total cost, for comparisons
+--   k(n)                 two-byte bytea key number n
+-- Messages are shown in terse form (no CONTEXT lines).
+\set ECHO none
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+--
+-- fact.x: k(1) 400 rows, k(2) 300, k(3) 150, 150 unique values (MCV list),
+-- with an index.  dim.y: 200 distinct keys with k(1) and k(3), without k(2),
+-- in a plain (not unique) index, so that the planner cannot turn a semi join
+-- into an inner join.  other.z: 50 unique keys.
+--
+CREATE TABLE fact (id int, x bytea, x2 bytea) WITH (autovacuum_enabled = off);
+INSERT INTO fact
+    SELECT g, k(n), k(n)
+      FROM (SELECT g, CASE WHEN g <= 400 THEN 1 WHEN g <= 700 THEN 2
+                           WHEN g <= 850 THEN 3 ELSE g + 150 END AS n
+              FROM generate_series(1, 1000) g) s;
+CREATE INDEX fact_x ON fact (x);
+CREATE TABLE dim (y bytea, y2 bytea, n int) WITH (autovacuum_enabled = off);
+INSERT INTO dim VALUES (k(1), k(1), 1), (k(3), k(3), 3);
+INSERT INTO dim SELECT k(1000 + g), k(1000 + g), g FROM generate_series(1, 198) g;
+CREATE INDEX dim_y ON dim (y);
+CREATE INDEX dim_y2 ON dim (y2);
+CREATE TABLE other (z bytea PRIMARY KEY, n int) WITH (autovacuum_enabled = off);
+INSERT INTO other SELECT k(1000 + g), g FROM generate_series(1, 50) g;
+ANALYZE fact, dim, other;
+-- inner join: (0.55 + 0.15) / 200 * 200000 = 700
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x = d.y') AS inner_join;
+ inner_join 
+------------
+        700
+(1 row)
+
+--
+-- Semi and anti joins.  Their size is left to the standard estimator.
+--
+SELECT est('SELECT * FROM fact f WHERE EXISTS (SELECT 1 FROM dim d WHERE d.y = f.x)') AS semi_exists,
+       est('SELECT * FROM fact f WHERE f.x IN (SELECT y FROM dim)') AS semi_in,
+       est('SELECT * FROM fact f WHERE f.x = ANY (SELECT y FROM dim)') AS semi_any,
+       est('SELECT * FROM fact f WHERE NOT EXISTS (SELECT 1 FROM dim d WHERE d.y = f.x)') AS anti_not_exists,
+       est('SELECT f.* FROM fact f LEFT JOIN dim d ON d.y = f.x WHERE d.y IS NULL') AS anti_left_join,
+       est('SELECT * FROM dim d WHERE EXISTS (SELECT 1 FROM fact f WHERE d.y = f.x)') AS semi_reversed,
+       est('SELECT * FROM dim d WHERE NOT EXISTS (SELECT 1 FROM fact f WHERE d.y = f.x)') AS anti_reversed;
+ semi_exists | semi_in | semi_any | anti_not_exists | anti_left_join | semi_reversed | anti_reversed 
+-------------+---------+----------+-----------------+----------------+---------------+---------------
+        1000 |    1000 |     1000 |               1 |              1 |           153 |            47
+(1 row)
+
+SET pg_refjoinsel.enable = off;
+SELECT est('SELECT * FROM fact f WHERE EXISTS (SELECT 1 FROM dim d WHERE d.y = f.x)') AS semi_exists,
+       est('SELECT * FROM fact f WHERE f.x IN (SELECT y FROM dim)') AS semi_in,
+       est('SELECT * FROM fact f WHERE f.x = ANY (SELECT y FROM dim)') AS semi_any,
+       est('SELECT * FROM fact f WHERE NOT EXISTS (SELECT 1 FROM dim d WHERE d.y = f.x)') AS anti_not_exists,
+       est('SELECT f.* FROM fact f LEFT JOIN dim d ON d.y = f.x WHERE d.y IS NULL') AS anti_left_join,
+       est('SELECT * FROM dim d WHERE EXISTS (SELECT 1 FROM fact f WHERE d.y = f.x)') AS semi_reversed,
+       est('SELECT * FROM dim d WHERE NOT EXISTS (SELECT 1 FROM fact f WHERE d.y = f.x)') AS anti_reversed;
+ semi_exists | semi_in | semi_any | anti_not_exists | anti_left_join | semi_reversed | anti_reversed 
+-------------+---------+----------+-----------------+----------------+---------------+---------------
+        1000 |    1000 |     1000 |               1 |              1 |           153 |            47
+(1 row)
+
+RESET pg_refjoinsel.enable;
+-- With the join estimator alone nothing inside a semi or anti join is
+-- refined.  To cost such a join the planner also asks for the inner-join
+-- selectivity of its clauses (compute_semi_anti_join_factors), with a
+-- made-up SpecialJoinInfo of type JOIN_INNER; a clause that crosses a semi
+-- or anti join is left alone in that request too.  Nothing is probed, and
+-- nothing is traced (an earlier version probed here).
+CALL trace('SELECT * FROM fact f WHERE EXISTS (SELECT 1 FROM dim d WHERE d.y = f.x)');
+CALL trace('SELECT * FROM fact f WHERE f.x IN (SELECT y FROM dim)');
+CALL trace('SELECT * FROM fact f WHERE NOT EXISTS (SELECT 1 FROM dim d WHERE d.y = f.x)');
+CALL trace('SELECT f.* FROM fact f LEFT JOIN dim d ON d.y = f.x WHERE d.y IS NULL');
+CALL trace('SELECT * FROM dim d WHERE EXISTS (SELECT 1 FROM fact f WHERE d.y = f.x)');
+CALL trace('SELECT * FROM dim d WHERE NOT EXISTS (SELECT 1 FROM fact f WHERE d.y = f.x)');
+-- The parameterized index scan inside an anti join.  other.z has 50 unique
+-- keys, none of them frequent in fact: (0.15 * 50/150) / 50 = 0.001.
+-- With the join estimator alone the scan of fact is estimated at
+-- 1000 / 153 = 7 rows per key, as without the extension.
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_bitmapscan = off;
+SET enable_material = off;
+SET enable_memoize = off;
+SELECT explain_rows('SELECT * FROM other o WHERE NOT EXISTS (SELECT 1 FROM fact f WHERE o.z = f.x)');
+                      explain_rows                      
+--------------------------------------------------------
+ Nested Loop Anti Join  (rows=1)
+   ->  Seq Scan on other o  (rows=50)
+   ->  Index Only Scan using fact_x on fact f  (rows=7)
+         Index Cond: (x = o.z)
+(4 rows)
+
+-- The cost of the nested-loop semi join depends on how many rows of fact a
+-- key is expected to match if it matches at all, which comes from that
+-- inner-join selectivity: it is the same as without the extension.
+SELECT plan_cost('SELECT * FROM other o WHERE EXISTS (SELECT 1 FROM fact f WHERE o.z = f.x)')
+       = plan_cost_disabled('SELECT * FROM other o WHERE EXISTS (SELECT 1 FROM fact f WHERE o.z = f.x)')
+       AS semi_join_cost_unchanged;
+ semi_join_cost_unchanged 
+--------------------------
+ t
+(1 row)
+
+-- With the restriction estimator the scan is refined, as documented:
+-- 1000 * 0.001 = 1 row per key.
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT explain_rows('SELECT * FROM other o WHERE NOT EXISTS (SELECT 1 FROM fact f WHERE o.z = f.x)');
+                      explain_rows                      
+--------------------------------------------------------
+ Nested Loop Anti Join  (rows=1)
+   ->  Seq Scan on other o  (rows=50)
+   ->  Index Only Scan using fact_x on fact f  (rows=1)
+         Index Cond: (x = o.z)
+(4 rows)
+
+SELECT explain_rows('SELECT * FROM other o WHERE EXISTS (SELECT 1 FROM fact f WHERE o.z = f.x)');
+                      explain_rows                      
+--------------------------------------------------------
+ Nested Loop Semi Join  (rows=50)
+   ->  Seq Scan on other o  (rows=50)
+   ->  Index Only Scan using fact_x on fact f  (rows=1)
+         Index Cond: (x = o.z)
+(4 rows)
+
+SET pg_refjoinsel.enable = off;
+SELECT explain_rows('SELECT * FROM other o WHERE NOT EXISTS (SELECT 1 FROM fact f WHERE o.z = f.x)');
+                      explain_rows                      
+--------------------------------------------------------
+ Nested Loop Anti Join  (rows=1)
+   ->  Seq Scan on other o  (rows=50)
+   ->  Index Only Scan using fact_x on fact f  (rows=7)
+         Index Cond: (x = o.z)
+(4 rows)
+
+RESET pg_refjoinsel.enable;
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET enable_bitmapscan;
+RESET enable_material;
+RESET enable_memoize;
+-- NOT IN is not a join at all
+CALL trace('SELECT * FROM fact f WHERE f.x NOT IN (SELECT y FROM dim)');
+-- A semi join to a unique key is an inner join to the planner, which drops
+-- the semi join from its list: the clause is refined as for the inner join.
+--   (0.15 * 50/150) / 50 * 1000 * 50 = 50 (the floor, 0.1 * 50/150, is lower)
+CALL trace('SELECT * FROM fact f WHERE EXISTS (SELECT 1 FROM other o WHERE o.z = f.x)');
+NOTICE:  pg_refjoinsel: fact.x in index other_pkey: probed 3, found 0
+SELECT est('SELECT * FROM fact f WHERE EXISTS (SELECT 1 FROM other o WHERE o.z = f.x)') AS semi_to_unique,
+       est('SELECT * FROM fact f JOIN other o ON o.z = f.x') AS inner_join,
+       (SELECT count(*) FROM fact f WHERE EXISTS (SELECT 1 FROM other o WHERE o.z = f.x)) AS actual;
+ semi_to_unique | inner_join | actual 
+----------------+------------+--------
+             50 |         50 |     50
+(1 row)
+
+SET pg_refjoinsel.enable = off;
+SELECT est('SELECT * FROM fact f WHERE EXISTS (SELECT 1 FROM other o WHERE o.z = f.x)') AS standard;
+ standard 
+----------
+      327
+(1 row)
+
+RESET pg_refjoinsel.enable;
+-- A semi join whose inner side is a join: the clauses inside the subquery
+-- are refined, the clause that crosses the semi join is not
+CALL trace('SELECT * FROM other o WHERE EXISTS (SELECT 1 FROM fact f JOIN dim d ON f.x = d.y WHERE f.x2 = o.z)');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+CALL trace('SELECT * FROM other o WHERE NOT EXISTS (SELECT 1 FROM fact f JOIN dim d ON f.x = d.y WHERE f.x2 = o.z)');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+--
+-- Outer joins above outer joins.  A column that a lower outer join can
+-- set to NULL does not match its index any more.
+--
+-- two left joins in a chain: fact against dim is probed
+CALL trace('SELECT * FROM other o LEFT JOIN dim d ON o.z = d.y LEFT JOIN fact f ON d.y = f.x');
+NOTICE:  pg_refjoinsel: other.z = dim.y: not applied (no MCV list)
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+CALL trace('SELECT * FROM fact f LEFT JOIN dim d ON d.y = f.x LEFT JOIN other o ON o.z = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+NOTICE:  pg_refjoinsel: dim.y = other.z: not applied (no MCV list)
+-- The probed column comes out of a full join: "no usable index", though
+-- the index is there.
+CALL trace('SELECT * FROM other o FULL JOIN dim d ON o.z = d.y FULL JOIN fact f ON d.y = f.x');
+NOTICE:  pg_refjoinsel: other.z = dim.y: not applied (no MCV list)
+NOTICE:  pg_refjoinsel: dim.y = fact.x: not applied (no usable index)
+CALL trace('SELECT * FROM (other o LEFT JOIN dim d ON o.z = d.y) FULL JOIN fact f ON d.y = f.x');
+NOTICE:  pg_refjoinsel: other.z = dim.y: not applied (no MCV list)
+NOTICE:  pg_refjoinsel: dim.y = fact.x: not applied (no usable index)
+SELECT est('SELECT * FROM (other o LEFT JOIN dim d ON o.z = d.y) FULL JOIN fact f ON d.y = f.x') AS refined;
+ refined 
+---------
+    1000
+(1 row)
+
+SET pg_refjoinsel.enable = off;
+SELECT est('SELECT * FROM (other o LEFT JOIN dim d ON o.z = d.y) FULL JOIN fact f ON d.y = f.x') AS standard;
+ standard 
+----------
+     1000
+(1 row)
+
+RESET pg_refjoinsel.enable;
+-- the MCV column coming out of an outer join is no obstacle
+CALL trace('SELECT * FROM (other o LEFT JOIN fact f ON o.z = f.x2) FULL JOIN dim d ON d.y = f.x');
+NOTICE:  pg_refjoinsel: fact.x2 in index other_pkey: probed 3, found 0
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+-- right and full joins of two tables
+CALL trace('SELECT * FROM fact f RIGHT JOIN dim d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+CALL trace('SELECT * FROM fact f FULL JOIN dim d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+-- an outer join that the WHERE clause turns into an inner join
+CALL trace('SELECT * FROM fact f LEFT JOIN dim d ON f.x = d.y WHERE d.n > 0');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+--
+-- Clauses that are not "column = column of another table"
+--
+-- expressions on either side: not considered, not traced
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x || ''\x''::bytea = d.y');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = d.y || ''\x''::bytea');
+CALL trace('SELECT * FROM fact f JOIN dim d ON substring(f.x from 1 for 2) = d.y');
+CALL trace('SELECT * FROM fact f JOIN dim d ON coalesce(f.x, ''\x''::bytea) = d.y');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = (SELECT d.y)');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = CASE WHEN d.n > 0 THEN d.y END');
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x || ''\x''::bytea = d.y') AS refined;
+ refined 
+---------
+    1000
+(1 row)
+
+SET pg_refjoinsel.enable = off;
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x || ''\x''::bytea = d.y') AS standard;
+ standard 
+----------
+     1000
+(1 row)
+
+RESET pg_refjoinsel.enable;
+-- a cast that changes nothing is dropped by the parser
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x::bytea = d.y::bytea');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+-- both columns of one table
+CALL trace('SELECT * FROM fact f WHERE f.x = f.x2');
+CALL trace('SELECT * FROM fact f JOIN dim d ON d.y = d.y2');
+-- ... also when a join to another table is around
+CALL trace('SELECT * FROM dim d JOIN fact f ON f.x = d.y WHERE f.x = f.x2');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+-- comparisons with constants and parameters
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = ''\x0001'' AND d.y = ''\x0001''');
+CALL trace('SELECT * FROM fact f WHERE f.x = ''\x0001''');
+SELECT est('SELECT * FROM fact f WHERE f.x = ''\x0001''') AS const_mcv,
+       est('SELECT * FROM fact f WHERE f.x = ''\x0064''') AS const_other,
+       est('SELECT * FROM dim d WHERE d.y = ''\x0001''') AS const_dim;
+ const_mcv | const_other | const_dim 
+-----------+-------------+-----------
+       400 |           1 |         1
+(1 row)
+
+-- a constant in the equivalence class leaves no join clause
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = d.y WHERE d.y = ''\x0001''');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = d.y WHERE f.x = ''\x0001''');
+-- other operators
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x <> d.y');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x < d.y');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x >= d.y');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x LIKE d.y');
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x <> d.y') AS refined;
+ refined 
+---------
+  199000
+(1 row)
+
+SET pg_refjoinsel.enable = off;
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x <> d.y') AS standard;
+ standard 
+----------
+   199000
+(1 row)
+
+RESET pg_refjoinsel.enable;
+-- no join clause at all
+CALL trace('SELECT * FROM fact f CROSS JOIN dim d');
+CALL trace('SELECT * FROM fact f JOIN dim d ON true');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.id = d.n');
+--
+-- Constructs that reach the join estimator with a pair of columns.
+-- The planner calls it for each of these, so they are refined too.
+--
+-- NATURAL and USING are plain equalities
+CREATE VIEW dim_x AS SELECT y AS x, n FROM dim;
+CALL trace('SELECT * FROM fact f JOIN dim_x d USING (x)');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+CALL trace('SELECT * FROM fact f NATURAL JOIN dim_x d');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+-- the clause next to others, under AND, with a volatile neighbour
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = d.y AND f.id > d.n AND random() < 2');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+-- two equalities between the same tables: two pairs
+--   0.0035 * 0.0035 * 200000 = 2.45
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = d.y AND f.x2 = d.y2');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+NOTICE:  pg_refjoinsel: fact.x2 in index dim_y2: probed 3, found 2
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x = d.y AND f.x2 = d.y2') AS two_clauses;
+ two_clauses 
+-------------
+           2
+(1 row)
+
+-- a row comparison is the same thing
+CALL trace('SELECT * FROM fact f JOIN dim d ON (f.x, f.x2) = (d.y, d.y2)');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+NOTICE:  pg_refjoinsel: fact.x2 in index dim_y2: probed 3, found 2
+SELECT est('SELECT * FROM fact f JOIN dim d ON (f.x, f.x2) = (d.y, d.y2)') AS row_comparison;
+ row_comparison 
+----------------
+              2
+(1 row)
+
+-- OR: s1 + s2 - s1 * s2 = 0.00698775 -> 1397.55
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = d.y OR f.x2 = d.y2');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+NOTICE:  pg_refjoinsel: fact.x2 in index dim_y2: probed 3, found 2
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x = d.y OR f.x2 = d.y2') AS or_clause;
+ or_clause 
+-----------
+      1398
+(1 row)
+
+-- IS DISTINCT FROM and IS NOT TRUE: 1 - s = 0.9965 -> 199300
+-- (NOT (a = b) becomes a <> b, which has estimators of its own)
+CALL trace('SELECT * FROM fact f JOIN dim d ON NOT (f.x = d.y)');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x IS DISTINCT FROM d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+CALL trace('SELECT * FROM fact f JOIN dim d ON (f.x = d.y) IS NOT TRUE');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x IS DISTINCT FROM d.y') AS is_distinct,
+       est('SELECT * FROM fact f JOIN dim d ON f.x IS NOT DISTINCT FROM d.y') AS is_not_distinct;
+ is_distinct | is_not_distinct 
+-------------+-----------------
+      199300 |             700
+(1 row)
+
+-- IN with columns of the other table, and = ANY over an array of them
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x IN (d.y, d.y2)');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+NOTICE:  pg_refjoinsel: fact.x in index dim_y2: probed 3, found 2
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = ANY (ARRAY[d.y, d.y2])');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+NOTICE:  pg_refjoinsel: fact.x in index dim_y2: probed 3, found 2
+CALL trace('SELECT * FROM fact f JOIN dim d ON d.y = ANY (ARRAY[f.x, f.x2])');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+NOTICE:  pg_refjoinsel: fact.x2 in index dim_y: probed 3, found 2
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x <> ALL (ARRAY[d.y, d.y2])');
+-- an array column, an array constant
+CREATE TABLE arr (ys bytea[]) WITH (autovacuum_enabled = off);
+INSERT INTO arr SELECT ARRAY[k(g), k(g + 1)] FROM generate_series(1, 20) g;
+ANALYZE arr;
+CALL trace('SELECT * FROM fact f JOIN arr a ON f.x = ANY (a.ys)');
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = ANY (''{"\\\\x0001","\\\\x0002"}''::bytea[]) AND d.y = ANY (''{"\\\\x0001"}''::bytea[])');
+-- NULLIF and CASE use the operator without estimating it as a clause
+CALL trace('SELECT nullif(f.x, d.y) FROM fact f JOIN dim d ON f.id = d.n');
+CALL trace('SELECT CASE f.x WHEN d.y THEN 1 END FROM fact f JOIN dim d ON f.id = d.n');
+-- a join clause in the HAVING clause and in a window partition
+CALL trace('SELECT f.x, count(*) FROM fact f JOIN dim d ON f.x = d.y GROUP BY f.x, d.y HAVING f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+CALL trace('SELECT count(*) OVER (PARTITION BY f.x = d.y) FROM fact f JOIN dim d ON f.id = d.n');
+-- grouping, DISTINCT and ordering by the join column
+CALL trace('SELECT DISTINCT f.x FROM fact f JOIN dim d ON f.x = d.y ORDER BY f.x');
+NOTICE:  pg_refjoinsel: fact.x in index dim_y: probed 3, found 2
+-- three tables whose columns are all equal: every pair is considered, none
+-- is refined (see the eclass test)
+CALL trace('SELECT * FROM fact f JOIN dim d ON f.x = d.y JOIN other o ON o.z = d.y');
+NOTICE:  pg_refjoinsel: fact.x = dim.y: not applied (equated to another column without MCV list)
+NOTICE:  pg_refjoinsel: fact.x = other.z: not applied (equated to another column without MCV list)
+NOTICE:  pg_refjoinsel: dim.y = other.z: not applied (no MCV list)
+SELECT est('SELECT * FROM fact f JOIN dim d ON f.x = d.y JOIN other o ON o.z = d.y') AS three_tables;
+ three_tables 
+--------------
+          327
+(1 row)
+
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+-- Leave nothing behind
+SET client_min_messages = warning;
+DROP SCHEMA rjs CASCADE;
+RESET client_min_messages;
+DROP EXTENSION pg_refjoinsel;
+SELECT count(*) AS operators_left_attached
+  FROM pg_operator
+ WHERE oprrest >= 16384 OR oprjoin >= 16384;
+ operators_left_attached 
+-------------------------
+                       0
+(1 row)
+

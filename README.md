@@ -41,25 +41,124 @@ it computes the join selectivity:
 
 * a probed value that was found contributes its exact frequency;
 * a probed value that was not found contributes nothing;
-* the values that were not probed are estimated as before, optionally scaled
-  by the hit ratio of the probes (see `pg_refjoinsel.tail`).
+* the values that were not probed are estimated as before: the smaller set of
+  remaining values is assumed to be contained in the larger one. Optionally,
+  they can be scaled by the hit ratio of the probes (see
+  `pg_refjoinsel.tail`).
 
 With zero probes the formula is exactly the one `eqjoinsel()` uses.
 
-The result is cached for the duration of the planning of one statement and is
-returned both for the join clause and for the same clause used as a
-parameterized index condition, so the two estimates agree.
+The result is cached while one statement is planned. If the restriction
+estimator is attached as well (see Usage), the same number is returned for
+the clause used as a parameterized index condition, so the two estimates
+agree.
 
-The cost is bounded: at most `pg_refjoinsel.max_probes` index descents per
-pair of columns, once per statement. The table is never scanned. An index is
-used only if the join column is its first key column or all key columns before
-it are fixed by `column = constant` conditions of the query, so a lookup is
-always a single descent.
+### Which index can be probed
 
-Everything else is left to the standard estimators: clauses that are not
-`column = column` between two plain tables, semi and anti joins, columns that
-both have or both lack an MCV list, tables without a suitable index,
-inheritance and partitioned tables, and columns the user may not read in full.
+An index is used only if every key column before the join column is bound, so
+that a lookup is a descent of the tree and never a skip scan or a full index
+scan. A leading index column can be bound in two ways:
+
+* by a `column = constant` condition of the query;
+* by a join clause with the other table, when the statistics list every value
+  of the column on that side and there are at most
+  `pg_refjoinsel.max_prefix_values` of them. Each value is tried in turn.
+
+The second way is what makes composite references work. A reference stored as
+a pair of columns `(type, id)` is joined on both, and the index is on the
+pair. The `type` column has a handful of values, so each MCV value of `id` is
+looked up under each of them: it has a partner only if one of the lookups
+finds it.
+
+When leading columns are bound by constants, the lookups see only a part of
+the table. The estimate is then made for that part; the planner applies the
+selectivity of the constant conditions separately, as usual.
+
+When leading columns are bound through join clauses, the extension assumes
+that the join column determines them, as the `id` of a reference determines
+its `type`. The planner estimates the join clauses on those columns
+separately and multiplies them with ours; under that assumption they filter
+nothing that the lookups have not already counted, so our estimate is divided
+by their selectivity, which is taken from the operator's own estimator. If the assumption does not hold (the same `id` occurs
+under several `type`s), the join is overestimated.
+
+A leading column bound through a join clause relies on the statistics of the
+other side listing all its values. If they are stale (a value added since the
+last `ANALYZE`), lookups under that value are not made.
+
+Only columns of the table can be bound, not expressions of an expression
+index.
+
+### Conditions on the side with the MCV list
+
+The MCV frequencies describe the whole column, while the query may filter the
+table first. The planner multiplies the selectivity of such a filter and of
+the join as if they were independent, which is wrong when the filter removes
+exactly the rows whose values have no partner: their absence would be counted
+twice.
+
+* Simple conditions on the join column itself are applied to the MCV values
+  before the lookups: `column op constant` (either order),
+  `column op ANY/ALL (constant array)` and `column IS [NOT] NULL`. The
+  operator must be one the planner evaluates on MCV values itself: its
+  restriction estimator is `eqsel`, `neqsel` or one of the `scalar*sel`
+  functions, and its function is strict and immutable. A value they reject is
+  neither looked up nor counted, and the part of the table that passes is
+  taken to be no more than the MCV list leaves. This covers the usual
+  `ref <> marker`. Conditions of any other form, even on the join column, are
+  not evaluated. With the restriction estimator attached, the operator's own
+  `=` no longer qualifies.
+* Conditions on other columns are taken to be independent of the join
+  column, as the planner takes them. If a condition on another column
+  removes exactly the rows whose values have no partner (a `kind` column that
+  says which rows hold a marker, say), their absence is counted twice and the
+  join is underestimated.
+
+### When it does not apply
+
+Everything else is left to the standard estimators:
+
+* clauses that are not `column = column` between two tables;
+* columns that both have, or both lack, an MCV list;
+* a probed side that is not a plain table or a materialized view (an
+  inheritance parent or a partitioned table has no single index; a single
+  partition joined on its own in a partitionwise join does qualify), or has
+  no suitable btree index (partial indexes are not used);
+* columns whose number of distinct values is not known from statistics or a
+  unique index;
+* clauses with a non-deterministic collation;
+* columns the user may not read in full: any column whose values take part in
+  a lookup requires the `SELECT` privilege on it, and tables with row-level
+  security or behind a security-barrier view are never probed;
+* a column that the query equates with more than one column lacking an MCV
+  list (`m.x = p.id AND p.id = q.id`): the planner derives a clause for every
+  pair, and refining several of them would count the same missing rows more
+  than once;
+* semi and anti joins (`IN`, `EXISTS`, `NOT EXISTS`): neither their size nor
+  the inner-join estimate the planner makes while costing them. A semi join
+  that the planner turns into an inner join (an `EXISTS` against a unique
+  key) is an inner join and is refined. With the restriction estimator
+  attached, the row estimate of a parameterized index scan inside a semi or
+  anti join is still refined.
+
+### Cost
+
+For one pair of columns the extension does at most `pg_refjoinsel.max_probes
+* pg_refjoinsel.max_prefix_values` index descents, each followed by at most
+one heap page visit to check visibility unless the page is all-visible. If
+the side with the MCV list has simple conditions on the join column, up to
+`4 * pg_refjoinsel.max_probes` of its MCV values are tested against them
+with the operator functions, which is the kind of work the planner's own
+estimators for those operators do anyway. This
+happens once per planning of a statement, not once per estimate. A statement
+that is planned for every execution (a custom plan of a prepared statement, a
+query built by `EXECUTE`) pays it every time.
+
+The lookups are subject to the same hazard as the planner's own index reads
+for histogram end points: an index range full of entries that point to dead
+rows has to be walked until `VACUUM` removes them. Lookups stop for a pair of
+columns after 100 heap pages were visited in vain. They may also set hint
+bits and mark dead index entries, as any index scan does.
 
 ## Installation
 
@@ -73,22 +172,51 @@ entry; it is loaded when an attached operator is first planned.
     CREATE EXTENSION pg_refjoinsel;
     SELECT pg_refjoinsel_attach('=(bytea,bytea)');
 
-`pg_refjoinsel_attach(regoperator)` switches the operator's `RESTRICT` and
-`JOIN` estimators with `ALTER OPERATOR`. The operator must currently use
-`eqsel` and `eqjoinsel`. The change is local to the current database and
-requires ownership of the operator, that is, superuser rights for a built-in
-operator.
+`pg_refjoinsel_attach(operator regoperator, with_restrict boolean DEFAULT
+false)` switches the estimators of the operator with `ALTER OPERATOR`. This
+requires superuser rights and is local to the current database.
 
-    SELECT * FROM pg_refjoinsel_operators;   -- what is attached
+* By default only the `JOIN` estimator is replaced. The size of joins is
+  refined; everything else about the operator stays as it was.
+* With `with_restrict => true` the `RESTRICT` estimator is replaced too. The
+  refinement then also reaches the row estimate of a parameterized index scan,
+  so that the cost of a nested loop agrees with the size of the join.
+  **This turns extended statistics off for the operator.** PostgreSQL applies
+  them (`CREATE STATISTICS`: functional dependencies, multivariate MCV lists)
+  only to clauses whose operator has `eqsel` as its restriction estimator, and
+  there is no way for an extension to change that. For the same reason an
+  `IN` list or `= ANY(array)` on such an operator is estimated as a generic
+  array condition rather than as a set of equalities. Use this mode only for
+  operators and databases where extended statistics do not matter.
+
+The operator must currently use `eqsel` and `eqjoinsel`. Its commutator, if
+it is a different operator (as for `=(integer,bigint)` and
+`=(bigint,integer)`), is attached as well, because the planner may use either
+form of a clause.
+
+    SELECT * FROM pg_refjoinsel_operators;   -- what is attached, and how
     SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+    SELECT pg_refjoinsel_detach_all();       -- or all at once
     DROP EXTENSION pg_refjoinsel;
 
-Detach every operator before dropping the extension. While an operator is
-attached, the extension cannot be dropped.
+**Detach every operator before dropping the extension.** An attached operator
+depends on the extension's functions:
 
-A changed estimator of a built-in operator is not part of a dump, so after
-`pg_upgrade` or a restore the operator is back to its standard estimators and
-has to be attached again.
+* for a built-in operator, `DROP EXTENSION` fails, with or without `CASCADE`,
+  saying that the operator is required by the database system;
+* for a user-defined operator, `DROP EXTENSION ... CASCADE` drops the operator
+  together with everything that uses it.
+
+Other things to know before attaching an operator:
+
+* The catalog change is replicated and is part of a physical backup. A standby
+  or a restored copy must have the library installed, or every query that uses
+  the operator fails while it is planned. Think twice before attaching the
+  equality operator of a type the system catalogs rely on (`oid`, `name`,
+  `integer`, `text`).
+* A changed estimator of a built-in operator is not part of a dump, so after
+  `pg_upgrade` or a restore from `pg_dump` the operator is back to its
+  standard estimators and has to be attached again.
 
 ## Configuration
 
@@ -96,7 +224,8 @@ has to be attached again.
 |---|---|---|
 | `pg_refjoinsel.enable` | `on` | Turns the refinement off without touching the catalog. |
 | `pg_refjoinsel.max_probes` | `32` | Maximum number of MCV values looked up per pair of columns. `0` disables probing. |
-| `pg_refjoinsel.tail` | `extrapolate` | How to estimate the values that were not probed. `containment` keeps the planner's assumption that the smaller set of values is contained in the larger one. `extrapolate` additionally limits the matching fraction to `(found + 1) / (probed + 1)`. |
+| `pg_refjoinsel.max_prefix_values` | `4` | Maximum number of value combinations tried for the leading index columns that are bound by a join clause rather than a constant. `0` requires constants. The worst case for one pair of columns is `max_probes * max_prefix_values` index descents. |
+| `pg_refjoinsel.tail` | `containment` | How to estimate the values that were not probed. `containment` keeps the planner's assumption that the smaller set of values is contained in the larger one. `extrapolate` additionally limits the matching fraction to `(found + 1) / (probed + 1)`, provided at least 10 values were probed. |
 | `pg_refjoinsel.trace` | `off` | Emits a `NOTICE` for every pair of columns that was considered: the index used and the number of values probed and found, or the reason the refinement was not applied. |
 
 All parameters can be set by any user in a session.
@@ -104,12 +233,32 @@ All parameters can be set by any user in a session.
 ## Limitations
 
 * Only one direction is measured: MCV values of one side against the index of
-  the other. Values outside the MCV list are still estimated.
+  the other. Values outside the MCV list are still estimated. The
+  `extrapolate` mode assumes that they are as likely to have a partner as the
+  frequent values. That is often false: the most frequent values tend to be
+  special ones (an empty reference, a predefined item) that are absent from
+  the other side for that very reason, while the rest are ordinary references.
+  `extrapolate` then underestimates badly, which is why it is not the default.
+* The statistics are as old as the last `ANALYZE`, the lookups see the table
+  as it is now. To stay on the safe side the estimate never goes to zero:
+  however few values were found, the matching fraction is at least the
+  frequency of the rarest value of the MCV list (capped at 10%), as if one
+  such value had appeared since, times the chance of a remaining value to
+  have a partner under the containment assumption.
+* Apart from the enumerated leading columns described above, each clause of a
+  multi-column join is still estimated on its own and the results are
+  multiplied, as the planner always does. Probing tells whether a value
+  exists on the other side; it does not measure the correlation between the
+  columns of a composite key.
 * The plan depends on the data at planning time. A cached generic plan keeps
-  the estimate it was built with.
+  the estimate it was built with, and when a leading index column is bound by
+  a parameter rather than a constant, the generic plan is costed without the
+  refinement.
 * Visibility is checked with a "not known dead" snapshot, as the planner does
-  when it reads the ends of an index: rows of uncommitted transactions count
-  as present.
+  when it reads the ends of an index: rows of uncommitted transactions and
+  recently deleted rows count as present.
+* When a foreign key matches the join, the planner takes the size of the join
+  from the foreign key, not from this estimator.
 
 ## License
 

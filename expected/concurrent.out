@@ -1,0 +1,137 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2_trace s1_begin s1_insert s2_trace s2_count s1_commit s2_trace s2_count
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 0
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO iso_dim VALUES (iso_k(1), 0), (iso_k(3), 0);
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 2
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s2_count: SELECT count(*) FROM iso_fact f JOIN iso_dim d ON f.x = d.y;
+count
+-----
+   20
+(1 row)
+
+step s1_commit: COMMIT;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 2
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s2_count: SELECT count(*) FROM iso_fact f JOIN iso_dim d ON f.x = d.y;
+count
+-----
+   80
+(1 row)
+
+
+starting permutation: s1_begin s1_insert s2_trace s1_rollback s2_trace
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO iso_dim VALUES (iso_k(1), 0), (iso_k(3), 0);
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 2
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s1_rollback: ROLLBACK;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 0
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+
+starting permutation: s1_begin s1_savepoint s1_insert s2_trace s1_rollback_to s2_trace s1_commit s2_trace
+step s1_begin: BEGIN;
+step s1_savepoint: SAVEPOINT sp;
+step s1_insert: INSERT INTO iso_dim VALUES (iso_k(1), 0), (iso_k(3), 0);
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 2
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s1_rollback_to: ROLLBACK TO sp;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 0
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s1_commit: COMMIT;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 0
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+
+starting permutation: s1_begin s1_update s2_trace s1_rollback s2_trace
+step s1_begin: BEGIN;
+step s1_update: UPDATE iso_dim SET y = iso_k(2) WHERE y = iso_k(1002);
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 1
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s1_rollback: ROLLBACK;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 0
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+
+starting permutation: s2_begin_rr s1_begin s1_insert s1_commit s2_trace s2_count s2_commit
+step s2_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM iso_dim;
+count
+-----
+   50
+(1 row)
+
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO iso_dim VALUES (iso_k(1), 0), (iso_k(3), 0);
+step s1_commit: COMMIT;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 2
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s2_count: SELECT count(*) FROM iso_fact f JOIN iso_dim d ON f.x = d.y;
+count
+-----
+   20
+(1 row)
+
+step s2_commit: COMMIT;
+
+starting permutation: s1_begin s1_insert s1_delete s2_trace s1_commit
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO iso_dim VALUES (iso_k(1), 0), (iso_k(3), 0);
+step s1_delete: DELETE FROM iso_dim WHERE y = iso_k(1001);
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 2
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y');
+step s1_commit: COMMIT;
+
+starting permutation: s1_begin s1_lock s1_insert s2_trace s1_commit
+step s1_begin: BEGIN;
+step s1_lock: LOCK TABLE iso_dim IN ACCESS EXCLUSIVE MODE;
+step s1_insert: INSERT INTO iso_dim VALUES (iso_k(1), 0), (iso_k(3), 0);
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y'); <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 2
+step s2_trace: <... completed>
+
+starting permutation: s1_begin s1_lock s1_insert s2_trace s1_rollback
+step s1_begin: BEGIN;
+step s1_lock: LOCK TABLE iso_dim IN ACCESS EXCLUSIVE MODE;
+step s1_insert: INSERT INTO iso_dim VALUES (iso_k(1), 0), (iso_k(3), 0);
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y'); <waiting ...>
+step s1_rollback: ROLLBACK;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 0
+step s2_trace: <... completed>
+
+starting permutation: s1_begin s1_drop s2_trace s1_commit
+step s1_begin: BEGIN;
+step s1_drop: DROP INDEX iso_dim_y;
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y'); <waiting ...>
+step s1_commit: COMMIT;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x = iso_dim.y: not applied (no usable index)
+step s2_trace: <... completed>
+
+starting permutation: s1_begin s1_drop s2_trace s1_rollback
+step s1_begin: BEGIN;
+step s1_drop: DROP INDEX iso_dim_y;
+step s2_trace: CALL iso_trace('SELECT * FROM iso_fact f JOIN iso_dim d ON f.x = d.y'); <waiting ...>
+step s1_rollback: ROLLBACK;
+s2: NOTICE:  pg_refjoinsel: iso_fact.x in index iso_dim_y: probed 3, found 0
+step s2_trace: <... completed>
+
+starting permutation: s1_temp s2_other_temp s1_temp_drop
+step s1_temp: CREATE TEMP TABLE iso_temp_dim (y bytea PRIMARY KEY);
+		  INSERT INTO iso_temp_dim VALUES (iso_k(1)), (iso_k(3));
+s2: NOTICE:  planning failed: cannot access temporary tables of other sessions
+step s2_other_temp: 
+    DO $$
+    DECLARE
+        temp_schema text;
+    BEGIN
+        SELECT n.nspname INTO temp_schema
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relname = 'iso_temp_dim';
+        CALL iso_trace(format('SELECT * FROM iso_fact f JOIN %I.iso_temp_dim d ON f.x = d.y',
+                              temp_schema));
+    EXCEPTION WHEN feature_not_supported THEN
+        RAISE NOTICE 'planning failed: %', SQLERRM;
+    END $$;
+
+step s1_temp_drop: DROP TABLE iso_temp_dim;

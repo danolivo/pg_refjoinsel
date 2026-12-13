@@ -1,0 +1,1283 @@
+--
+-- attach: pg_refjoinsel_attach(operator, with_restrict),
+-- pg_refjoinsel_detach(), pg_refjoinsel_detach_all() and the
+-- pg_refjoinsel_operators view; their error paths and privileges; commutators;
+-- DROP EXTENSION while an operator is attached; installation into another
+-- schema; and the configuration parameters.
+--
+-- Start from a known state even if an earlier test file failed half-way,
+-- then create the extension (in schema public), the schema rjs for the test
+-- objects, and the helpers:
+--   CALL trace(query)    plans the query with pg_refjoinsel.trace = on
+--   est(query)           row estimate of the top plan node
+--   explain_rows(query)  EXPLAIN with the row estimate of every node
+--   plan_cost(query), plan_cost_disabled(query)  total cost, for comparisons
+--   k(n)                 two-byte bytea key number n
+-- Messages are shown in terse form (no CONTEXT lines).
+\set ECHO none
+\set VERBOSITY default
+-- Nothing is attached after CREATE EXTENSION
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |  oprjoin  
+---------+-----------
+ eqsel   | eqjoinsel
+(1 row)
+
+SELECT proname, pg_get_function_arguments(oid) AS arguments, prosecdef,
+       has_function_privilege('public', oid, 'EXECUTE') AS public_execute
+  FROM pg_proc WHERE proname LIKE 'pg\_refjoinsel\_%' ORDER BY proname;
+         proname          |                      arguments                      | prosecdef | public_execute 
+--------------------------+-----------------------------------------------------+-----------+----------------
+ pg_refjoinsel_attach     | op regoperator, with_restrict boolean DEFAULT false | f         | f
+ pg_refjoinsel_detach     | op regoperator                                      | f         | f
+ pg_refjoinsel_detach_all |                                                     | f         | f
+ pg_refjoinsel_join       | internal, oid, internal, smallint, internal         | f         | t
+ pg_refjoinsel_restrict   | internal, oid, internal, integer                    | f         | t
+(5 rows)
+
+-- Detaching an operator that is not attached does nothing
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        0
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |  oprjoin  
+---------+-----------
+ eqsel   | eqjoinsel
+(1 row)
+
+--
+-- By default only the join estimator is replaced
+--
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |      oprjoin       
+---------+--------------------
+ eqsel   | pg_refjoinsel_join
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | f
+(1 row)
+
+-- again: nothing changes
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', false);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach(op => '=(bytea,bytea)', with_restrict => false);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | f
+(1 row)
+
+-- the operator now depends on the join estimator only
+SELECT refobjid::regproc AS depends_on, deptype
+  FROM pg_depend
+ WHERE classid = 'pg_operator'::regclass
+   AND objid = '=(bytea,bytea)'::regoperator
+ ORDER BY 1;
+     depends_on     | deptype 
+--------------------+---------
+ pg_refjoinsel_join | n
+(1 row)
+
+-- with_restrict adds the restriction estimator
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+        oprrest         |      oprjoin       
+------------------------+--------------------
+ pg_refjoinsel_restrict | pg_refjoinsel_join
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | t
+(1 row)
+
+SELECT refobjid::regproc AS depends_on, deptype
+  FROM pg_depend
+ WHERE classid = 'pg_operator'::regclass
+   AND objid = '=(bytea,bytea)'::regoperator
+ ORDER BY 1;
+       depends_on       | deptype 
+------------------------+---------
+ pg_refjoinsel_restrict | n
+ pg_refjoinsel_join     | n
+(2 rows)
+
+-- attaching never removes an estimator
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', false);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | t
+(1 row)
+
+-- detach removes both
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |  oprjoin  
+---------+-----------
+ eqsel   | eqjoinsel
+(1 row)
+
+SELECT count(*) FROM pg_depend
+ WHERE classid = 'pg_operator'::regclass AND objid = '=(bytea,bytea)'::regoperator;
+ count 
+-------
+     0
+(1 row)
+
+-- both at once
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', with_restrict => true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | t
+(1 row)
+
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+--
+-- The commutator of a cross-type operator is attached and detached with it
+--
+SELECT pg_refjoinsel_attach('=(integer,bigint)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+     operator      | join_estimator | restrict_estimator 
+-------------------+----------------+--------------------
+ =(bigint,integer) | t              | f
+ =(integer,bigint) | t              | f
+(2 rows)
+
+-- the other one of the pair, with the restriction estimator this time
+SELECT pg_refjoinsel_attach('=(bigint,integer)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+     operator      | join_estimator | restrict_estimator 
+-------------------+----------------+--------------------
+ =(bigint,integer) | t              | t
+ =(integer,bigint) | t              | t
+(2 rows)
+
+SELECT pg_refjoinsel_attach('=(smallint,bigint)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach('=(integer,integer)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach('=(text,text)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+      operator      | join_estimator | restrict_estimator 
+--------------------+----------------+--------------------
+ =(bigint,integer)  | t              | t
+ =(bigint,smallint) | t              | t
+ =(integer,bigint)  | t              | t
+ =(integer,integer) | t              | f
+ =(smallint,bigint) | t              | t
+ =(text,text)       | t              | t
+(6 rows)
+
+-- detaching either one of a pair detaches both
+SELECT pg_refjoinsel_detach('=(bigint,integer)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_detach('=(integer,bigint)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+      operator      | join_estimator | restrict_estimator 
+--------------------+----------------+--------------------
+ =(bigint,smallint) | t              | t
+ =(integer,integer) | t              | f
+ =(smallint,bigint) | t              | t
+ =(text,text)       | t              | t
+(4 rows)
+
+-- detach_all counts the operators it finds attached
+SELECT pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        4
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+SELECT pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        0
+(1 row)
+
+--
+-- Arguments that are refused
+--
+-- NULLs
+SELECT pg_refjoinsel_attach(NULL);
+ERROR:  arguments must not be null
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 11 at RAISE
+SELECT pg_refjoinsel_attach(NULL, true);
+ERROR:  arguments must not be null
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 11 at RAISE
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', NULL);
+ERROR:  arguments must not be null
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 11 at RAISE
+SELECT pg_refjoinsel_detach(NULL);
+ERROR:  arguments must not be null
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_detach(regoperator) line 8 at RAISE
+-- not estimated by eqsel/eqjoinsel
+SELECT pg_refjoinsel_attach('<(integer,integer)');
+ERROR:  operator <(integer,integer) does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+SELECT pg_refjoinsel_attach('<>(bytea,bytea)', true);
+ERROR:  operator <>(bytea,bytea) does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+SELECT pg_refjoinsel_attach('~~(text,text)');
+ERROR:  operator ~~(text,text) does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+SELECT pg_refjoinsel_attach('&&(anyarray,anyarray)');
+ERROR:  operator &&(anyarray,anyarray) does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+-- no estimators at all
+SELECT pg_refjoinsel_attach('+(integer,integer)');
+ERROR:  operator +(integer,integer) does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+-- prefix operators
+SELECT pg_refjoinsel_attach('-(NONE,integer)');
+ERROR:  operator -(NONE,integer) is not a binary operator
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 24 at RAISE
+SELECT pg_refjoinsel_attach('@(NONE,bigint)', true);
+ERROR:  operator @(NONE,bigint) is not a binary operator
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 24 at RAISE
+-- nonexistent operators and types
+SELECT pg_refjoinsel_attach('=(bytea,integer)');
+ERROR:  operator does not exist: =(bytea,integer)
+LINE 1: SELECT pg_refjoinsel_attach('=(bytea,integer)');
+                                    ^
+SELECT pg_refjoinsel_attach('===(integer,integer)');
+ERROR:  operator does not exist: ===(integer,integer)
+LINE 1: SELECT pg_refjoinsel_attach('===(integer,integer)');
+                                    ^
+SELECT pg_refjoinsel_attach('=(no_such_type,integer)');
+ERROR:  type "no_such_type" does not exist
+LINE 1: SELECT pg_refjoinsel_attach('=(no_such_type,integer)');
+                                    ^
+SELECT pg_refjoinsel_attach('=');
+ERROR:  expected a left parenthesis
+LINE 1: SELECT pg_refjoinsel_attach('=');
+                                    ^
+SELECT pg_refjoinsel_attach('');
+ERROR:  expected a left parenthesis
+LINE 1: SELECT pg_refjoinsel_attach('');
+                                    ^
+SELECT pg_refjoinsel_attach(0::oid::regoperator);
+ERROR:  operator with OID 0 does not exist
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 32 at RAISE
+SELECT pg_refjoinsel_attach(4000000000::oid::regoperator, true);
+ERROR:  operator with OID 4000000000 does not exist
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 32 at RAISE
+SELECT pg_refjoinsel_detach('=(bytea,integer)');
+ERROR:  operator does not exist: =(bytea,integer)
+LINE 1: SELECT pg_refjoinsel_detach('=(bytea,integer)');
+                                    ^
+-- detach of an unknown OID is an error, as for attach; detach of an
+-- operator that never was attached does nothing
+SELECT pg_refjoinsel_detach(0::oid::regoperator);
+ERROR:  operator with OID 0 does not exist
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_detach(regoperator) line 11 at RAISE
+SELECT pg_refjoinsel_detach(4000000000::oid::regoperator);
+ERROR:  operator with OID 4000000000 does not exist
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_detach(regoperator) line 11 at RAISE
+SELECT pg_refjoinsel_detach('<(integer,integer)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_detach('-(NONE,integer)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '<(integer,integer)'::regoperator;
+   oprrest   |     oprjoin     
+-------------+-----------------
+ scalarltsel | scalarltjoinsel
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '-(NONE,integer)'::regoperator;
+ oprrest | oprjoin 
+---------+---------
+ -       | -
+(1 row)
+
+-- nothing of the above changed the catalog
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+--
+-- User-defined operators, in a schema and with a type that need quoting
+--
+CREATE SCHEMA "Rjs Ops";
+CREATE DOMAIN "Rjs Ops"."Key Type" AS integer;
+CREATE FUNCTION "Rjs Ops".key_eq("Rjs Ops"."Key Type", "Rjs Ops"."Key Type") RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1::integer = $2::integer;
+CREATE FUNCTION "Rjs Ops".key_eq("Rjs Ops"."Key Type", bigint) RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1::bigint = $2;
+CREATE FUNCTION "Rjs Ops".key_eq(bigint, "Rjs Ops"."Key Type") RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1 = $2::bigint;
+CREATE OPERATOR "Rjs Ops".=== (
+    LEFTARG = "Rjs Ops"."Key Type", RIGHTARG = "Rjs Ops"."Key Type",
+    FUNCTION = "Rjs Ops".key_eq, COMMUTATOR = OPERATOR("Rjs Ops".===),
+    RESTRICT = eqsel, JOIN = eqjoinsel);
+CREATE OPERATOR "Rjs Ops".<<>> (
+    LEFTARG = "Rjs Ops"."Key Type", RIGHTARG = "Rjs Ops"."Key Type",
+    FUNCTION = "Rjs Ops".key_eq,
+    RESTRICT = neqsel, JOIN = neqjoinsel);
+SELECT pg_refjoinsel_attach('"Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type")');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach('"Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type")', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach('"Rjs Ops".<<>>("Rjs Ops"."Key Type","Rjs Ops"."Key Type")');
+ERROR:  operator "Rjs Ops".<<>>("Rjs Ops"."Key Type","Rjs Ops"."Key Type") does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+                         operator                         | join_estimator | restrict_estimator 
+----------------------------------------------------------+----------------+--------------------
+ "Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type") | t              | t
+(1 row)
+
+SELECT oprname, oprrest, oprjoin FROM pg_operator WHERE oprname IN ('===', '<<>>') ORDER BY oprname COLLATE "C", oid;
+ oprname |        oprrest         |      oprjoin       
+---------+------------------------+--------------------
+ <<>>    | neqsel                 | neqjoinsel
+ ===     | pg_refjoinsel_restrict | pg_refjoinsel_join
+(2 rows)
+
+SELECT pg_refjoinsel_detach('"Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type")');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT oprname, oprrest, oprjoin FROM pg_operator WHERE oprname IN ('===', '<<>>') ORDER BY oprname COLLATE "C", oid;
+ oprname | oprrest |  oprjoin   
+---------+---------+------------
+ <<>>    | neqsel  | neqjoinsel
+ ===     | eqsel   | eqjoinsel
+(2 rows)
+
+-- a cross-type pair whose commutator cannot be attached: nothing is changed
+CREATE OPERATOR "Rjs Ops".=== (
+    LEFTARG = "Rjs Ops"."Key Type", RIGHTARG = bigint,
+    FUNCTION = "Rjs Ops".key_eq, COMMUTATOR = OPERATOR("Rjs Ops".===),
+    RESTRICT = eqsel, JOIN = eqjoinsel);
+CREATE OPERATOR "Rjs Ops".=== (
+    LEFTARG = bigint, RIGHTARG = "Rjs Ops"."Key Type",
+    FUNCTION = "Rjs Ops".key_eq, COMMUTATOR = OPERATOR("Rjs Ops".===),
+    RESTRICT = neqsel, JOIN = eqjoinsel);
+SELECT pg_refjoinsel_attach('"Rjs Ops".===("Rjs Ops"."Key Type",bigint)');
+ERROR:  operator "Rjs Ops".===(bigint,"Rjs Ops"."Key Type") does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+ALTER OPERATOR "Rjs Ops".=== (bigint, "Rjs Ops"."Key Type") SET (RESTRICT = eqsel);
+SELECT pg_refjoinsel_attach('"Rjs Ops".===("Rjs Ops"."Key Type",bigint)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+                  operator                  | join_estimator | restrict_estimator 
+--------------------------------------------+----------------+--------------------
+ "Rjs Ops".===("Rjs Ops"."Key Type",bigint) | t              | f
+ "Rjs Ops".===(bigint,"Rjs Ops"."Key Type") | t              | f
+(2 rows)
+
+SELECT pg_refjoinsel_detach('"Rjs Ops".===(bigint,"Rjs Ops"."Key Type")');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+--
+-- Operators changed by hand
+--
+-- only the restriction estimator is ours: the view shows it, attach
+-- completes it, detach resets it
+ALTER OPERATOR "Rjs Ops".=== ("Rjs Ops"."Key Type", "Rjs Ops"."Key Type")
+    SET (RESTRICT = pg_refjoinsel_restrict);
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+                         operator                         | join_estimator | restrict_estimator 
+----------------------------------------------------------+----------------+--------------------
+ "Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type") | f              | t
+(1 row)
+
+SELECT pg_refjoinsel_attach('"Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type")');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+                         operator                         | join_estimator | restrict_estimator 
+----------------------------------------------------------+----------------+--------------------
+ "Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type") | t              | t
+(1 row)
+
+SELECT pg_refjoinsel_detach('"Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type")');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+-- Our join estimator on an operator whose restriction estimator is
+-- neqsel: attach refuses it; detach resets the join estimator only (to
+-- eqjoinsel, as it cannot know what was there) and leaves neqsel alone
+ALTER OPERATOR "Rjs Ops".<<>> ("Rjs Ops"."Key Type", "Rjs Ops"."Key Type")
+    SET (JOIN = pg_refjoinsel_join);
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+                         operator                          | join_estimator | restrict_estimator 
+-----------------------------------------------------------+----------------+--------------------
+ "Rjs Ops".<<>>("Rjs Ops"."Key Type","Rjs Ops"."Key Type") | t              | f
+(1 row)
+
+SELECT pg_refjoinsel_attach('"Rjs Ops".<<>>("Rjs Ops"."Key Type","Rjs Ops"."Key Type")', true);
+ERROR:  operator "Rjs Ops".<<>>("Rjs Ops"."Key Type","Rjs Ops"."Key Type") does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+SELECT pg_refjoinsel_detach('"Rjs Ops".<<>>("Rjs Ops"."Key Type","Rjs Ops"."Key Type")');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT oprname, oprrest, oprjoin FROM pg_operator WHERE oprname = '<<>>';
+ oprname | oprrest |  oprjoin  
+---------+---------+-----------
+ <<>>    | neqsel  | eqjoinsel
+(1 row)
+
+-- the same through detach_all
+ALTER OPERATOR "Rjs Ops".<<>> ("Rjs Ops"."Key Type", "Rjs Ops"."Key Type")
+    SET (JOIN = pg_refjoinsel_join, RESTRICT = scalarltsel);
+SELECT pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        1
+(1 row)
+
+SELECT oprname, oprrest, oprjoin FROM pg_operator WHERE oprname = '<<>>';
+ oprname |   oprrest   |  oprjoin  
+---------+-------------+-----------
+ <<>>    | scalarltsel | eqjoinsel
+(1 row)
+
+DROP SCHEMA "Rjs Ops" CASCADE;
+NOTICE:  drop cascades to 8 other objects
+DETAIL:  drop cascades to type "Rjs Ops"."Key Type"
+drop cascades to function "Rjs Ops".key_eq("Rjs Ops"."Key Type","Rjs Ops"."Key Type")
+drop cascades to function "Rjs Ops".key_eq("Rjs Ops"."Key Type",bigint)
+drop cascades to function "Rjs Ops".key_eq(bigint,"Rjs Ops"."Key Type")
+drop cascades to operator "Rjs Ops".===("Rjs Ops"."Key Type","Rjs Ops"."Key Type")
+drop cascades to operator "Rjs Ops".<<>>("Rjs Ops"."Key Type","Rjs Ops"."Key Type")
+drop cascades to operator "Rjs Ops".===(bigint,"Rjs Ops"."Key Type")
+drop cascades to operator "Rjs Ops".===("Rjs Ops"."Key Type",bigint)
+--
+-- Functions with the names of the estimators, elsewhere and with other
+-- arguments, are not mistaken for them
+--
+CREATE FUNCTION public.pg_refjoinsel_join(integer) RETURNS float8
+    LANGUAGE sql RETURN 0.5;
+CREATE FUNCTION public.pg_refjoinsel_restrict(text) RETURNS float8
+    LANGUAGE sql RETURN 0.5;
+CREATE FUNCTION rjs.pg_refjoinsel_join(internal, oid, internal, smallint, internal) RETURNS float8
+    LANGUAGE internal STABLE STRICT AS 'eqjoinsel';
+CREATE FUNCTION rjs.pg_refjoinsel_restrict(internal, oid, internal, integer) RETURNS float8
+    LANGUAGE internal STABLE STRICT AS 'eqsel';
+CREATE FUNCTION rjs.eqsel(internal, oid, internal, integer) RETURNS float8
+    LANGUAGE internal STABLE STRICT AS 'neqsel';
+CREATE FUNCTION rjs.eqjoinsel(integer) RETURNS float8
+    LANGUAGE sql RETURN 0.5;
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest::regprocedure, oprjoin::regprocedure
+  FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+                           oprrest                            |                              oprjoin                               
+--------------------------------------------------------------+--------------------------------------------------------------------
+ public.pg_refjoinsel_restrict(internal,oid,internal,integer) | public.pg_refjoinsel_join(internal,oid,internal,smallint,internal)
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | t
+(1 row)
+
+-- an operator that uses the look-alikes is not ours
+CREATE FUNCTION rjs.int_same(integer, integer) RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1 = $2;
+CREATE OPERATOR rjs.=== (
+    LEFTARG = integer, RIGHTARG = integer, FUNCTION = rjs.int_same,
+    COMMUTATOR = OPERATOR(rjs.===),
+    RESTRICT = rjs.pg_refjoinsel_restrict, JOIN = rjs.pg_refjoinsel_join);
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | t
+(1 row)
+
+SELECT pg_refjoinsel_attach('rjs.===(integer,integer)');
+ERROR:  operator rjs.===(integer,integer) does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+SELECT pg_refjoinsel_detach('rjs.===(integer,integer)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest::regprocedure, oprjoin::regprocedure FROM pg_operator WHERE oprname = '===';
+                        oprrest                        |                           oprjoin                           
+-------------------------------------------------------+-------------------------------------------------------------
+ pg_refjoinsel_restrict(internal,oid,internal,integer) | pg_refjoinsel_join(internal,oid,internal,smallint,internal)
+(1 row)
+
+ALTER OPERATOR rjs.=== (integer, integer) SET (RESTRICT = rjs.eqsel, JOIN = eqjoinsel);
+SELECT pg_refjoinsel_attach('rjs.===(integer,integer)');
+ERROR:  operator rjs.===(integer,integer) does not use eqsel and eqjoinsel
+HINT:  Only operators estimated by eqsel() and eqjoinsel() can be attached.
+CONTEXT:  PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 27 at RAISE
+SELECT pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        1
+(1 row)
+
+SELECT oprrest::regprocedure, oprjoin::regprocedure
+  FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+               oprrest                |                      oprjoin                       
+--------------------------------------+----------------------------------------------------
+ eqsel(internal,oid,internal,integer) | eqjoinsel(internal,oid,internal,smallint,internal)
+(1 row)
+
+DROP OPERATOR rjs.=== (integer, integer);
+DROP FUNCTION rjs.int_same(integer, integer);
+DROP FUNCTION public.pg_refjoinsel_join(integer);
+DROP FUNCTION public.pg_refjoinsel_restrict(text);
+DROP FUNCTION rjs.pg_refjoinsel_join(internal, oid, internal, smallint, internal);
+DROP FUNCTION rjs.pg_refjoinsel_restrict(internal, oid, internal, integer);
+DROP FUNCTION rjs.eqsel(internal, oid, internal, integer);
+DROP FUNCTION rjs.eqjoinsel(integer);
+--
+-- Privileges
+--
+CREATE ROLE regress_rjs_user;
+CREATE ROLE regress_rjs_owner;
+GRANT USAGE ON SCHEMA rjs TO regress_rjs_user, regress_rjs_owner;
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SET SESSION AUTHORIZATION regress_rjs_user;
+-- the view is readable by everybody
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | f
+(1 row)
+
+-- the functions are not
+SELECT pg_refjoinsel_attach('=(integer,integer)');
+ERROR:  permission denied for function pg_refjoinsel_attach
+SELECT pg_refjoinsel_attach('=(integer,integer)', true);
+ERROR:  permission denied for function pg_refjoinsel_attach
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ERROR:  permission denied for function pg_refjoinsel_detach
+SELECT pg_refjoinsel_detach_all();
+ERROR:  permission denied for function pg_refjoinsel_detach_all
+-- nor can the catalog be changed directly
+ALTER OPERATOR = (integer, integer) SET (JOIN = pg_refjoinsel_join);
+ERROR:  must be owner of operator =
+ALTER OPERATOR = (bytea, bytea) SET (JOIN = eqjoinsel);
+ERROR:  must be owner of operator =
+DROP EXTENSION pg_refjoinsel;
+ERROR:  must be owner of extension pg_refjoinsel
+RESET SESSION AUTHORIZATION;
+-- EXECUTE on the functions is not enough
+GRANT EXECUTE ON FUNCTION pg_refjoinsel_attach(regoperator, boolean),
+                          pg_refjoinsel_detach(regoperator),
+                          pg_refjoinsel_detach_all()
+    TO regress_rjs_user, regress_rjs_owner;
+SET SESSION AUTHORIZATION regress_rjs_user;
+SELECT pg_refjoinsel_attach('=(integer,integer)');
+ERROR:  must be owner of operator =
+CONTEXT:  SQL statement "ALTER OPERATOR pg_catalog.= (integer, integer) SET (JOIN = public.pg_refjoinsel_join)"
+PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 43 at EXECUTE
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ERROR:  must be owner of operator =
+CONTEXT:  SQL statement "ALTER OPERATOR pg_catalog.= (bytea, bytea) SET (JOIN = pg_catalog.eqjoinsel)"
+PL/pgSQL function public.pg_refjoinsel_detach(regoperator) line 22 at EXECUTE
+SELECT pg_refjoinsel_detach_all();
+ERROR:  must be owner of operator =
+CONTEXT:  SQL statement "ALTER OPERATOR pg_catalog.= (bytea, bytea) SET (JOIN = pg_catalog.eqjoinsel)"
+PL/pgSQL function public.pg_refjoinsel_detach(regoperator) line 22 at EXECUTE
+SQL statement "SELECT public.pg_refjoinsel_detach(o)"
+PL/pgSQL function public.pg_refjoinsel_detach_all() line 8 at PERFORM
+RESET SESSION AUTHORIZATION;
+-- not even for an operator the caller owns: only a superuser may set an
+-- estimator that is not built in
+GRANT CREATE ON SCHEMA rjs TO regress_rjs_owner;
+SET SESSION AUTHORIZATION regress_rjs_owner;
+CREATE FUNCTION rjs.int_same(integer, integer) RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1 = $2;
+CREATE OPERATOR rjs.=== (
+    LEFTARG = integer, RIGHTARG = integer, FUNCTION = rjs.int_same,
+    COMMUTATOR = OPERATOR(rjs.===), RESTRICT = eqsel, JOIN = eqjoinsel);
+SELECT pg_refjoinsel_attach('rjs.===(integer,integer)');
+ERROR:  must be superuser to specify a non-built-in join estimator function
+CONTEXT:  SQL statement "ALTER OPERATOR rjs.=== (integer, integer) SET (JOIN = public.pg_refjoinsel_join)"
+PL/pgSQL function public.pg_refjoinsel_attach(regoperator,boolean) line 43 at EXECUTE
+RESET SESSION AUTHORIZATION;
+-- a superuser attaches it; another role cannot detach it, the owner can
+SELECT pg_refjoinsel_attach('rjs.===(integer,integer)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SET SESSION AUTHORIZATION regress_rjs_user;
+SELECT pg_refjoinsel_detach('rjs.===(integer,integer)');
+ERROR:  must be owner of operator ===
+CONTEXT:  SQL statement "ALTER OPERATOR rjs.=== (integer, integer) SET (RESTRICT = pg_catalog.eqsel, JOIN = pg_catalog.eqjoinsel)"
+PL/pgSQL function public.pg_refjoinsel_detach(regoperator) line 22 at EXECUTE
+RESET SESSION AUTHORIZATION;
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+       operator       | join_estimator | restrict_estimator 
+----------------------+----------------+--------------------
+ =(bytea,bytea)       | t              | f
+ ===(integer,integer) | t              | t
+(2 rows)
+
+SET SESSION AUTHORIZATION regress_rjs_owner;
+SELECT pg_refjoinsel_detach('rjs.===(integer,integer)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+RESET SESSION AUTHORIZATION;
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | f
+(1 row)
+
+DROP OPERATOR rjs.=== (integer, integer);
+DROP FUNCTION rjs.int_same(integer, integer);
+REVOKE ALL ON SCHEMA rjs FROM regress_rjs_user, regress_rjs_owner;
+REVOKE EXECUTE ON FUNCTION pg_refjoinsel_attach(regoperator, boolean),
+                           pg_refjoinsel_detach(regoperator),
+                           pg_refjoinsel_detach_all()
+    FROM regress_rjs_user, regress_rjs_owner;
+DROP ROLE regress_rjs_user, regress_rjs_owner;
+-- the estimators cannot be called from SQL
+SELECT pg_refjoinsel_join(NULL, 0, NULL, 0::smallint, NULL);
+ERROR:  function pg_refjoinsel_join(unknown, integer, unknown, smallint, unknown) does not exist
+LINE 1: SELECT pg_refjoinsel_join(NULL, 0, NULL, 0::smallint, NULL);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+SELECT pg_refjoinsel_restrict(NULL, 0, NULL, 0);
+ERROR:  function pg_refjoinsel_restrict(unknown, integer, unknown, integer) does not exist
+LINE 1: SELECT pg_refjoinsel_restrict(NULL, 0, NULL, 0);
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+--
+-- DROP EXTENSION while a built-in operator is attached.  It is refused, also
+-- with CASCADE, though the message names the operator and not the extension.
+--
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | f
+(1 row)
+
+DROP EXTENSION pg_refjoinsel;
+ERROR:  cannot drop operator =(bytea,bytea) because it is required by the database system
+DROP EXTENSION pg_refjoinsel CASCADE;
+ERROR:  cannot drop operator =(bytea,bytea) because it is required by the database system
+DROP FUNCTION pg_refjoinsel_join(internal, oid, internal, smallint, internal) CASCADE;
+ERROR:  cannot drop function pg_refjoinsel_join(internal,oid,internal,smallint,internal) because extension pg_refjoinsel requires it
+HINT:  You can drop extension pg_refjoinsel instead.
+DROP FUNCTION pg_refjoinsel_attach(regoperator, boolean);
+ERROR:  cannot drop function pg_refjoinsel_attach(regoperator,boolean) because extension pg_refjoinsel requires it
+HINT:  You can drop extension pg_refjoinsel instead.
+DROP FUNCTION pg_refjoinsel_detach_all();
+ERROR:  cannot drop function pg_refjoinsel_detach_all() because extension pg_refjoinsel requires it
+HINT:  You can drop extension pg_refjoinsel instead.
+DROP VIEW pg_refjoinsel_operators;
+ERROR:  cannot drop view pg_refjoinsel_operators because extension pg_refjoinsel requires it
+HINT:  You can drop extension pg_refjoinsel instead.
+-- nothing was damaged: the operator is still attached and still plans
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | f
+(1 row)
+
+CREATE TABLE att_m (x bytea) WITH (autovacuum_enabled = off);
+CREATE TABLE att_p (y bytea PRIMARY KEY) WITH (autovacuum_enabled = off);
+INSERT INTO att_m SELECT k(g % 4) FROM generate_series(1, 40) g;
+INSERT INTO att_p SELECT k(g) FROM generate_series(1, 20) g;
+ANALYZE att_m, att_p;
+SET pg_refjoinsel.trace = on;
+SELECT count(*) FROM att_m JOIN att_p ON att_m.x = att_p.y;
+NOTICE:  pg_refjoinsel: att_m.x in index att_p_pkey: probed 4, found 3
+ count 
+-------
+    30
+(1 row)
+
+RESET pg_refjoinsel.trace;
+-- CREATE EXTENSION twice
+CREATE EXTENSION pg_refjoinsel;
+ERROR:  extension "pg_refjoinsel" already exists
+CREATE EXTENSION IF NOT EXISTS pg_refjoinsel;
+NOTICE:  extension "pg_refjoinsel" already exists, skipping
+-- after detaching, the extension goes away and bytea equality still plans
+SELECT pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        1
+(1 row)
+
+DROP EXTENSION pg_refjoinsel;
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |  oprjoin  
+---------+-----------
+ eqsel   | eqjoinsel
+(1 row)
+
+SELECT count(*) FROM pg_depend
+ WHERE classid = 'pg_operator'::regclass AND objid = '=(bytea,bytea)'::regoperator;
+ count 
+-------
+     0
+(1 row)
+
+SET pg_refjoinsel.trace = on;
+SELECT count(*) FROM att_m JOIN att_p ON att_m.x = att_p.y;
+ count 
+-------
+    30
+(1 row)
+
+RESET pg_refjoinsel.trace;
+--
+-- The extension in a schema of its own
+--
+CREATE SCHEMA rjs_home;
+CREATE EXTENSION pg_refjoinsel SCHEMA rjs_home;
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');     -- not on the search path
+ERROR:  function pg_refjoinsel_attach(unknown) does not exist
+LINE 1: SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+SELECT rjs_home.pg_refjoinsel_attach('=(bytea,bytea)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT rjs_home.pg_refjoinsel_attach('=(integer,bigint)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM rjs_home.pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+     operator      | join_estimator | restrict_estimator 
+-------------------+----------------+--------------------
+ =(bigint,integer) | t              | f
+ =(bytea,bytea)    | t              | t
+ =(integer,bigint) | t              | f
+(3 rows)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+             oprrest             |           oprjoin           
+---------------------------------+-----------------------------
+ rjs_home.pg_refjoinsel_restrict | rjs_home.pg_refjoinsel_join
+(1 row)
+
+SET pg_refjoinsel.trace = on;
+SELECT count(*) FROM att_m JOIN att_p ON att_m.x = att_p.y;
+NOTICE:  pg_refjoinsel: att_m.x in index att_p_pkey: probed 4, found 3
+ count 
+-------
+    30
+(1 row)
+
+RESET pg_refjoinsel.trace;
+-- the extension is not relocatable
+ALTER EXTENSION pg_refjoinsel SET SCHEMA public;
+ERROR:  extension "pg_refjoinsel" does not support SET SCHEMA
+DROP SCHEMA rjs_home CASCADE;
+ERROR:  cannot drop operator =(bytea,bytea) because it is required by the database system
+SELECT rjs_home.pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT rjs_home.pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        2
+(1 row)
+
+SELECT * FROM rjs_home.pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+DROP SCHEMA rjs_home CASCADE;
+NOTICE:  drop cascades to extension pg_refjoinsel
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |  oprjoin  
+---------+-----------
+ eqsel   | eqjoinsel
+(1 row)
+
+-- In a schema whose name needs quoting (failed in an earlier version,
+-- which quoted the name twice)
+CREATE SCHEMA "Rjs Home";
+CREATE EXTENSION pg_refjoinsel SCHEMA "Rjs Home";
+SELECT "Rjs Home".pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |            oprjoin            
+---------+-------------------------------
+ eqsel   | "Rjs Home".pg_refjoinsel_join
+(1 row)
+
+SELECT "Rjs Home".pg_refjoinsel_attach('=(bytea,bytea)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+              oprrest              |            oprjoin            
+-----------------------------------+-------------------------------
+ "Rjs Home".pg_refjoinsel_restrict | "Rjs Home".pg_refjoinsel_join
+(1 row)
+
+SELECT * FROM "Rjs Home".pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | t
+(1 row)
+
+-- and the estimators run from there
+CREATE TABLE home_m (x bytea) WITH (autovacuum_enabled = off);
+INSERT INTO home_m SELECT k(g % 3) FROM generate_series(1, 300) g;
+CREATE TABLE home_p (y bytea PRIMARY KEY) WITH (autovacuum_enabled = off);
+INSERT INTO home_p SELECT k(g) FROM generate_series(1, 100) g;
+ANALYZE home_m, home_p;
+CALL trace('SELECT * FROM home_m m JOIN home_p p ON m.x = p.y');
+NOTICE:  pg_refjoinsel: home_m.x in index home_p_pkey: probed 3, found 2
+DROP TABLE home_m, home_p;
+SELECT "Rjs Home".pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |  oprjoin  
+---------+-----------
+ eqsel   | eqjoinsel
+(1 row)
+
+SELECT "Rjs Home".pg_refjoinsel_attach('=(integer,bigint)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT "Rjs Home".pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        2
+(1 row)
+
+DROP SCHEMA "Rjs Home" CASCADE;
+NOTICE:  drop cascades to extension pg_refjoinsel
+SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperator;
+ oprrest |  oprjoin  
+---------+-----------
+ eqsel   | eqjoinsel
+(1 row)
+
+-- a schema name that cannot be embedded into the script is refused
+CREATE SCHEMA "rjs'quote";
+CREATE EXTENSION pg_refjoinsel SCHEMA "rjs'quote";
+ERROR:  invalid character in extension "pg_refjoinsel" schema: must not contain any of ""$'\"
+DROP SCHEMA "rjs'quote";
+--
+-- Attaching inside a transaction that is rolled back
+--
+CREATE EXTENSION pg_refjoinsel SCHEMA public;
+BEGIN;
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SET LOCAL pg_refjoinsel.trace = on;
+SELECT count(*) FROM att_m JOIN att_p ON att_m.x = att_p.y;
+NOTICE:  pg_refjoinsel: att_m.x in index att_p_pkey: probed 4, found 3
+ count 
+-------
+    30
+(1 row)
+
+ROLLBACK;
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+ operator | join_estimator | restrict_estimator 
+----------+----------------+--------------------
+(0 rows)
+
+SET pg_refjoinsel.trace = on;
+SELECT count(*) FROM att_m JOIN att_p ON att_m.x = att_p.y;
+ count 
+-------
+    30
+(1 row)
+
+-- attach and detach take effect for already cached plans too
+PREPARE att_q AS SELECT count(*) FROM att_m JOIN att_p ON att_m.x = att_p.y;
+EXECUTE att_q;
+ count 
+-------
+    30
+(1 row)
+
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+EXECUTE att_q;
+NOTICE:  pg_refjoinsel: att_m.x in index att_p_pkey: probed 4, found 3
+ count 
+-------
+    30
+(1 row)
+
+EXECUTE att_q;
+ count 
+-------
+    30
+(1 row)
+
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+EXECUTE att_q;
+ count 
+-------
+    30
+(1 row)
+
+DEALLOCATE att_q;
+RESET pg_refjoinsel.trace;
+--
+-- Configuration parameters
+--
+SELECT name, setting, min_val, max_val, enumvals, context, vartype
+  FROM pg_settings WHERE name LIKE 'pg\_refjoinsel.%' ORDER BY name;
+              name               |   setting   | min_val | max_val |         enumvals          | context | vartype 
+---------------------------------+-------------+---------+---------+---------------------------+---------+---------
+ pg_refjoinsel.enable            | on          |         |         |                           | user    | bool
+ pg_refjoinsel.max_prefix_values | 4           | 0       | 64      |                           | user    | integer
+ pg_refjoinsel.max_probes        | 32          | 0       | 1000    |                           | user    | integer
+ pg_refjoinsel.tail              | containment |         |         | {containment,extrapolate} | user    | enum
+ pg_refjoinsel.trace             | off         |         |         |                           | user    | bool
+(5 rows)
+
+SET pg_refjoinsel.max_probes = -1;
+ERROR:  -1 is outside the valid range for parameter "pg_refjoinsel.max_probes" (0 .. 1000)
+SET pg_refjoinsel.max_probes = 1001;
+ERROR:  1001 is outside the valid range for parameter "pg_refjoinsel.max_probes" (0 .. 1000)
+SET pg_refjoinsel.max_probes = 1000;
+SET pg_refjoinsel.max_probes = 'many';
+ERROR:  invalid value for parameter "pg_refjoinsel.max_probes": "many"
+SET pg_refjoinsel.max_prefix_values = -1;
+ERROR:  -1 is outside the valid range for parameter "pg_refjoinsel.max_prefix_values" (0 .. 64)
+SET pg_refjoinsel.max_prefix_values = 65;
+ERROR:  65 is outside the valid range for parameter "pg_refjoinsel.max_prefix_values" (0 .. 64)
+SET pg_refjoinsel.max_prefix_values = 64;
+SET pg_refjoinsel.max_prefix_values = 0;
+SET pg_refjoinsel.tail = 'none';
+ERROR:  invalid value for parameter "pg_refjoinsel.tail": "none"
+HINT:  Available values: containment, extrapolate.
+SET pg_refjoinsel.tail = 'CONTAINMENT';
+SHOW pg_refjoinsel.tail;
+ pg_refjoinsel.tail 
+--------------------
+ containment
+(1 row)
+
+SET pg_refjoinsel.enable = maybe;
+ERROR:  parameter "pg_refjoinsel.enable" requires a Boolean value
+SET pg_refjoinsel.trace = 2;
+ERROR:  parameter "pg_refjoinsel.trace" requires a Boolean value
+SET pg_refjoinsel.no_such_parameter = 1;
+ERROR:  invalid configuration parameter name "pg_refjoinsel.no_such_parameter"
+DETAIL:  "pg_refjoinsel" is a reserved prefix.
+RESET pg_refjoinsel.max_probes;
+RESET pg_refjoinsel.max_prefix_values;
+RESET pg_refjoinsel.tail;
+-- an unprivileged role may set all of them
+CREATE ROLE regress_rjs_user;
+SET SESSION AUTHORIZATION regress_rjs_user;
+SET pg_refjoinsel.enable = off;
+SET pg_refjoinsel.max_probes = 5;
+SET pg_refjoinsel.max_prefix_values = 5;
+SET pg_refjoinsel.tail = containment;
+SET pg_refjoinsel.trace = on;
+RESET SESSION AUTHORIZATION;
+RESET pg_refjoinsel.enable;
+RESET pg_refjoinsel.max_probes;
+RESET pg_refjoinsel.max_prefix_values;
+RESET pg_refjoinsel.tail;
+RESET pg_refjoinsel.trace;
+DROP ROLE regress_rjs_user;
+-- Parameters set before the library is loaded are checked when it loads,
+-- which happens in the middle of planning
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+\c -
+SET search_path = rjs, public;
+SET pg_refjoinsel.tail = 'sometimes';
+SET pg_refjoinsel.max_probes = 2;
+SET pg_refjoinsel.max_prefix_values = 100;
+SET pg_refjoinsel.trace = on;
+SET pg_refjoinsel.no_such_parameter = 1;
+SELECT count(*) FROM att_m JOIN att_p ON att_m.x = att_p.y;
+WARNING:  100 is outside the valid range for parameter "pg_refjoinsel.max_prefix_values" (0 .. 64)
+WARNING:  invalid value for parameter "pg_refjoinsel.tail": "sometimes"
+HINT:  Available values: containment, extrapolate.
+WARNING:  invalid configuration parameter name "pg_refjoinsel.no_such_parameter", removing it
+DETAIL:  "pg_refjoinsel" is now a reserved prefix.
+NOTICE:  pg_refjoinsel: att_m.x in index att_p_pkey: probed 2, found 1
+ count 
+-------
+    30
+(1 row)
+
+SHOW pg_refjoinsel.tail;
+ pg_refjoinsel.tail 
+--------------------
+ containment
+(1 row)
+
+SHOW pg_refjoinsel.max_probes;
+ pg_refjoinsel.max_probes 
+--------------------------
+ 2
+(1 row)
+
+SHOW pg_refjoinsel.max_prefix_values;
+ pg_refjoinsel.max_prefix_values 
+---------------------------------
+ 4
+(1 row)
+
+SHOW pg_refjoinsel.no_such_parameter;
+ERROR:  unrecognized configuration parameter "pg_refjoinsel.no_such_parameter"
+\c -
+SET search_path = rjs, public;
+LOAD 'pg_refjoinsel';
+SHOW pg_refjoinsel.max_probes;
+ pg_refjoinsel.max_probes 
+--------------------------
+ 32
+(1 row)
+
+SELECT pg_refjoinsel_detach_all();
+ pg_refjoinsel_detach_all 
+--------------------------
+                        1
+(1 row)
+
+-- Leave nothing behind
+SET client_min_messages = warning;
+DROP SCHEMA rjs CASCADE;
+RESET client_min_messages;
+DROP EXTENSION pg_refjoinsel;
+SELECT count(*) AS operators_left_attached
+  FROM pg_operator
+ WHERE oprrest >= 16384 OR oprjoin >= 16384;
+ operators_left_attached 
+-------------------------
+                       0
+(1 row)
+

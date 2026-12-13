@@ -9,7 +9,8 @@ PGFILEDESC = "pg_refjoinsel - join selectivity refined by index probes"
 EXTENSION = pg_refjoinsel
 DATA = pg_refjoinsel--1.0.sql
 
-REGRESS =
+REGRESS = attach basic index prefix types collation cache eclass joins relkinds security visibility planner nested scenarios stress
+ISOLATION = concurrent
 
 ifdef USE_PGXS
 PG_CONFIG ?= pg_config

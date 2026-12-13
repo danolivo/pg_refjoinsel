@@ -12,8 +12,8 @@
  *
  * This module replaces the guess by a measurement.  It takes the most
  * frequent values of the side that has an MCV list and looks each of them
- * up in a btree index of the other side.  The number of lookups is bounded
- * and the table itself is never scanned.  The result corrects the join
+ * up in a btree index of the other side.  The number of lookups is limited
+ * and the table itself is not scanned.  The result corrects the join
  * selectivity, and the same number is returned for the clause when it is
  * estimated as a parameterized restriction (the inner side of a nested
  * loop), so that both estimates agree.
@@ -28,25 +28,36 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/stratnum.h"
+#include "access/sysattr.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/visibilitymap.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_statistic.h"
+#include "catalog/pg_type.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "lib/ilist.h"
 #include "miscadmin.h"
+#include "nodes/bitmapset.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/pathnodes.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/plancat.h"
 #include "optimizer/paths.h"
 #include "parser/parsetree.h"
 #include "storage/bufmgr.h"
+#include "utils/array.h"
+#include "utils/datum.h"
+#include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
@@ -72,6 +83,26 @@ PG_FUNCTION_INFO_V1(pg_refjoinsel_join);
  */
 #define RJS_VISITED_PAGES_LIMIT 100
 
+/*
+ * The hit ratio of the probes is applied to the values that were not
+ * probed only if at least this many values were probed.  A ratio taken from
+ * two or three lookups says nothing about the rest.
+ */
+#define RJS_MIN_EXTRAPOLATE_PROBES 10
+
+/*
+ * Upper limit of the weight that is always left to the MCV side, however
+ * few of its values were found (see rjs_compute_selectivity).
+ */
+#define RJS_MAX_FLOOR 0.1
+
+/*
+ * At most this many times max_probes MCV values are tested against the
+ * MCV side's own conditions on the join column, when looking for values
+ * that pass them.
+ */
+#define RJS_FILTER_FACTOR 4
+
 /* How to estimate the part of the MCV side that was not probed */
 typedef enum RjsTailMode
 {
@@ -85,10 +116,17 @@ static const struct config_enum_entry rjs_tail_options[] = {
 	{NULL, 0, false}
 };
 
+/*
+ * Nonzero while we ask the planner for the selectivity of a binding clause
+ * (see rjs_enum_scankey); our join estimator then steps aside.
+ */
+static int	rjs_divisor_depth = 0;
+
 /* GUC variables */
 static bool rjs_enable = true;
 static int	rjs_max_probes = 32;
-static int	rjs_tail = RJS_TAIL_EXTRAPOLATE;
+static int	rjs_max_prefix_values = 4;
+static int	rjs_tail = RJS_TAIL_CONTAINMENT;
 static bool rjs_trace = false;
 
 /*
@@ -96,13 +134,15 @@ static bool rjs_trace = false;
  *
  * A join clause is estimated many times while one query is planned: once
  * per candidate join relation, and once per index path and parameterization
- * as a restriction.  The result of the probes is a property of the two
- * columns, so it is computed once and kept for the rest of the planning.
+ * as a restriction.  The result of the probes depends only on the two
+ * relations as this query sees them, so it is computed once and kept for
+ * the rest of the planning.
  *
  * There is one cache per PlannerGlobal.  Its memory context is a child of
- * the planner's context, so it goes away with the planning data.  The reset
- * callback unlinks the cache then, which is what makes it safe to identify
- * a planner run by the address of its PlannerGlobal.
+ * the context that holds the PlannerGlobal, so the cache cannot outlive it.
+ * The reset callback unlinks the cache when that happens, which is what
+ * makes it safe to identify a planner run by the address of its
+ * PlannerGlobal.
  */
 typedef struct RjsKey
 {
@@ -139,16 +179,88 @@ typedef struct RjsProbe
 	int			nfound;			/* ... of which have a partner */
 	double		mass_probed;	/* sum of frequencies of the probed values */
 	double		mass_found;		/* sum of frequencies of the found values */
-	Oid			indexoid;		/* index used, for the trace message */
+	int			nexcluded;		/* MCV values excluded by M's own conditions */
 } RjsProbe;
+
+/*
+ * What the restriction clauses of the MCV side M say, as far as it matters
+ * for the probes.
+ *
+ * Simple clauses on the join column itself are applied to the MCV values:
+ * a value they reject cannot reach the join, so it is neither probed nor
+ * counted.  'same_sel' is the planner's selectivity of those clauses.
+ *
+ * Clauses on other columns are taken to be independent of the join column,
+ * as the planner takes them.
+ */
+typedef struct RjsFilter
+{
+	bool		have_same;		/* some clause on the join column was applied */
+	Selectivity same_sel;
+	double		mass_excluded;	/* frequency of the MCV values rejected */
+} RjsFilter;
+
+/*
+ * A clause on the join column that can be applied to a value of it:
+ * "column op const", "const op column", "column op ANY/ALL (const array)"
+ * or "column IS [NOT] NULL".
+ */
+typedef enum RjsTestKind
+{
+	RJS_TEST_OP,
+	RJS_TEST_ARRAY,
+	RJS_TEST_NULL,
+} RjsTestKind;
+
+typedef struct RjsValueTest
+{
+	RjsTestKind kind;
+	FmgrInfo	proc;
+	Oid			collation;
+	bool		column_left;	/* RJS_TEST_OP: column is the left operand */
+	Datum		constvalue;		/* RJS_TEST_OP */
+	int			nelems;			/* RJS_TEST_ARRAY */
+	Datum	   *elems;
+	bool	   *elemnulls;
+	bool		use_or;
+	bool		is_not_null;	/* RJS_TEST_NULL */
+} RjsValueTest;
+
+/*
+ * How to look a value up in an index of the probed relation.
+ *
+ * The last scan key takes the value.  The keys before it bind the leading
+ * index columns: either to a constant of the query, or, for "enumerated"
+ * columns, to each of a few values in turn.
+ *
+ * Bound leading columns mean that the lookup sees only a part of the
+ * relation.  'const_sel' and 'enum_sel' are the planner's estimates of the
+ * parts selected by the constants and by the enumerated values.
+ * 'enum_join_sel' estimates what the planner will apply for the join
+ * clauses that bind the enumerated columns.
+ */
+typedef struct RjsIndexPlan
+{
+	IndexOptInfo *index;
+	int			nkeys;
+	ScanKeyData skeys[INDEX_MAX_KEYS];
+	int			nenum;			/* number of enumerated leading columns */
+	int			enumkey[INDEX_MAX_KEYS];	/* their scan key numbers */
+	int			enumnvalues[INDEX_MAX_KEYS];
+	Datum	   *enumvalues[INDEX_MAX_KEYS];
+	int			ncombos;		/* product of enumnvalues[], 1 if none */
+	Selectivity const_sel;		/* part of P fixed by constants */
+	Selectivity enum_sel;		/* part of P having the enumerated values */
+	Selectivity enum_join_sel;	/* selectivity of the enumerated join clauses */
+} RjsIndexPlan;
 
 #define RjsIndexCollMatches(idxcoll, exprcoll) \
 	((idxcoll) == InvalidOid || (idxcoll) == (exprcoll))
 
 
 /*
- * Memory context callback: the planner's context is being reset or
- * deleted, so forget the cache that lived in it.
+ * Memory context callback: the context that holds the PlannerGlobal is
+ * being reset or deleted, so forget the cache that lived in it.
  */
 static void
 rjs_cache_reset_callback(void *arg)
@@ -160,7 +272,6 @@ rjs_cache_reset_callback(void *arg)
 
 /*
  * Find or create the cache for the planner run that 'root' belongs to.
- * Returns NULL if there is nowhere to keep it.
  */
 static RjsCache *
 rjs_get_cache(PlannerInfo *root)
@@ -170,7 +281,7 @@ rjs_get_cache(PlannerInfo *root)
 	RjsCache   *cache;
 	HASHCTL		ctl;
 
-	if (root->glob == NULL || root->planner_cxt == NULL)
+	if (root->glob == NULL)
 		return NULL;
 
 	dlist_foreach(iter, &rjs_caches)
@@ -180,7 +291,7 @@ rjs_get_cache(PlannerInfo *root)
 			return cache;
 	}
 
-	cxt = AllocSetContextCreate(root->planner_cxt,
+	cxt = AllocSetContextCreate(GetMemoryChunkContext(root->glob),
 								"pg_refjoinsel cache",
 								ALLOCSET_SMALL_SIZES);
 	cache = (RjsCache *) MemoryContextAllocZero(cxt, sizeof(RjsCache));
@@ -201,8 +312,9 @@ rjs_get_cache(PlannerInfo *root)
 }
 
 /*
- * If 'node' is a plain column of a base relation of this query level,
- * possibly under a binary-compatible relabeling, return the Var.
+ * If 'node' is a plain column of a table that is a base relation of this
+ * query level, possibly under a binary-compatible relabeling, return the
+ * Var.
  */
 static Var *
 rjs_plain_var(PlannerInfo *root, Node *node)
@@ -217,24 +329,49 @@ rjs_plain_var(PlannerInfo *root, Node *node)
 	var = (Var *) node;
 	if (var->varlevelsup != 0 ||
 		IS_SPECIAL_VARNO(var->varno) ||
-		var->varno >= root->simple_rel_array_size ||
 		var->varattno <= 0)
+		return NULL;
+	if (find_base_rel_noerr(root, var->varno) == NULL)
+		return NULL;
+	if (planner_rt_fetch(var->varno, root)->rtekind != RTE_RELATION)
 		return NULL;
 
 	return var;
 }
 
 /*
- * Can the index of 'rel' be probed for values of this relation?  Only
- * ordinary tables read by themselves qualify: an inheritance parent stands
- * for its children too, and its own index does not cover them.
+ * May the user read every row of this column?
+ *
+ * The values of one table are looked up in another one, and the outcome
+ * shows in the row estimates and in the trace.  Nothing must be revealed
+ * that the user could not find out with a query.  examine_variable()'s
+ * acl_ok flag is no help: it is not computed when a column has no
+ * statistics, which is the normal state of the probed side.
+ */
+static bool
+rjs_column_selectable(PlannerInfo *root, Index varno, AttrNumber attno)
+{
+	Bitmapset  *attrs;
+
+	attrs = bms_make_singleton(attno - FirstLowInvalidHeapAttributeNumber);
+	return all_rows_selectable(root, varno, attrs);
+}
+
+/*
+ * Can an index of 'rel' answer whether the relation holds a value?  Only
+ * an ordinary table read by itself qualifies: an inheritance parent stands
+ * for its children too, and its own index does not cover them.  A leaf
+ * partition or inheritance child joined on its own (a partitionwise join)
+ * is such a table.
  */
 static bool
 rjs_rel_is_probeable(PlannerInfo *root, RelOptInfo *rel)
 {
 	RangeTblEntry *rte;
 
-	if (rel == NULL || rel->reloptkind != RELOPT_BASEREL)
+	if (rel == NULL ||
+		(rel->reloptkind != RELOPT_BASEREL &&
+		 rel->reloptkind != RELOPT_OTHER_MEMBER_REL))
 		return false;
 
 	rte = planner_rt_fetch(rel->relid, root);
@@ -247,17 +384,149 @@ rjs_rel_is_probeable(PlannerInfo *root, RelOptInfo *rel)
 }
 
 /*
+ * Does the column have an MCV list?  Nothing is fetched.
+ */
+static bool
+rjs_has_mcv(VariableStatData *vardata)
+{
+	AttStatsSlot sslot;
+
+	if (!HeapTupleIsValid(vardata->statsTuple))
+		return false;
+	if (!get_attstatsslot(&sslot, vardata->statsTuple,
+						  STATISTIC_KIND_MCV, InvalidOid, 0))
+		return false;
+	free_attstatsslot(&sslot);
+	return true;
+}
+
+/*
+ * Translate a column of a partition or inheritance child into the column of
+ * its topmost parent.  Returns false if the column has no counterpart.
+ */
+static bool
+rjs_top_parent_column(PlannerInfo *root, Var *var)
+{
+	while (root->append_rel_array != NULL &&
+		   root->append_rel_array[var->varno] != NULL)
+	{
+		AppendRelInfo *appinfo = root->append_rel_array[var->varno];
+		AttrNumber	parent_attno;
+
+		if (var->varattno > appinfo->num_child_cols)
+			return false;
+		parent_attno = appinfo->parent_colnos[var->varattno - 1];
+		if (parent_attno <= 0)
+			return false;
+		var->varno = appinfo->parent_relid;
+		var->varattno = parent_attno;
+	}
+	return true;
+}
+
+/*
+ * The two columns may belong to an equivalence class with more members:
+ * "m.x = p.y AND p.y = q.z".  The planner then derives a clause for every
+ * pair and uses whichever fits the join order.  If m.x could be refined
+ * against both p.y and q.z, joining all three would apply "the part of m
+ * that has a partner" twice, although the two losses are usually the same
+ * rows.  The standard estimate has no such problem, because it assumes
+ * that nothing is lost.
+ *
+ * So we refine a pair only when every other member of its class has an MCV
+ * list: clauses between two MCV columns are estimated by eqjoinsel() from
+ * the lists themselves.  Return false if some other member has none, or is
+ * something we cannot tell.
+ */
+static bool
+rjs_eclass_allows(PlannerInfo *root, Var *var1, Var *var2)
+{
+	ListCell   *lc;
+	Var			top1;
+	Var			top2;
+
+	/*
+	 * Equivalence classes hold the columns of the parent of a partition or
+	 * inheritance child, not of the child itself.
+	 */
+	top1 = *var1;
+	top2 = *var2;
+	if (!rjs_top_parent_column(root, &top1) ||
+		!rjs_top_parent_column(root, &top2))
+		return false;
+	var1 = &top1;
+	var2 = &top2;
+
+	foreach(lc, root->eq_classes)
+	{
+		EquivalenceClass *ec = (EquivalenceClass *) lfirst(lc);
+		bool		have1 = false;
+		bool		have2 = false;
+		bool		others_ok = true;
+		ListCell   *lc2;
+
+		if (!bms_is_member(var1->varno, ec->ec_relids) ||
+			!bms_is_member(var2->varno, ec->ec_relids))
+			continue;
+
+		foreach(lc2, ec->ec_members)
+		{
+			EquivalenceMember *em = (EquivalenceMember *) lfirst(lc2);
+			Var		   *var;
+			VariableStatData vardata;
+
+			if (em->em_is_const)
+				continue;
+
+			var = rjs_plain_var(root, (Node *) em->em_expr);
+			if (var == NULL)
+			{
+				others_ok = false;
+				continue;
+			}
+			if (var->varno == var1->varno && var->varattno == var1->varattno)
+			{
+				have1 = true;
+				continue;
+			}
+			if (var->varno == var2->varno && var->varattno == var2->varattno)
+			{
+				have2 = true;
+				continue;
+			}
+
+			examine_variable(root, (Node *) em->em_expr, 0, &vardata);
+			if (!rjs_has_mcv(&vardata))
+				others_ok = false;
+			ReleaseVariableStats(vardata);
+		}
+
+		if (have1 && have2)
+			return others_ok;
+	}
+
+	/* Not in a common class: the clause stands alone */
+	return true;
+}
+
+/*
  * Look for "indexcol = Const" among the restriction clauses of the
- * relation.  On success, fill the scan key for that index column.
+ * relation.  On success, fill the scan key for that index column and
+ * return the selectivity of the clause.
  *
  * This is what lets an index be probed when the join column is not its
  * first column but everything before it is fixed by the query.
  */
 static bool
-rjs_const_scankey(RelOptInfo *rel, IndexOptInfo *index, int indexcol,
-				  ScanKey skey)
+rjs_const_scankey(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index,
+				  int indexcol, ScanKey skey, Selectivity *selec)
 {
 	ListCell   *lc;
+
+	/* The constant says something about this column, too */
+	if (index->indexkeys[indexcol] <= 0 ||
+		!rjs_column_selectable(root, rel->relid, index->indexkeys[indexcol]))
+		return false;
 
 	foreach(lc, rel->baserestrictinfo)
 	{
@@ -314,6 +583,7 @@ rjs_const_scankey(RelOptInfo *rel, IndexOptInfo *index, int indexcol,
 							   index->indexcollations[indexcol],
 							   get_opcode(opno),
 							   con->constvalue);
+		*selec = clause_selectivity(root, (Node *) rinfo, 0, JOIN_INNER, NULL);
 		return true;
 	}
 
@@ -321,30 +591,304 @@ rjs_const_scankey(RelOptInfo *rel, IndexOptInfo *index, int indexcol,
 }
 
 /*
+ * Find a column of relation 'partner_relid' that the query equates with
+ * the index column 'indexcol' of 'rel': "indexcol = partner.column".
+ * Returns the partner expression, our own side of the clause, and the
+ * operator in that form.
+ *
+ * Both places where such a clause can live are searched: the join clauses
+ * of the relation (clauses of outer joins stay there) and the equivalence
+ * classes (where the clauses of inner joins end up).
+ */
+static Node *
+rjs_find_partner(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index,
+				 int indexcol, Index partner_relid, Node **mine, Oid *opno)
+{
+	ListCell   *lc;
+	Relids		pair;
+
+	pair = bms_add_member(bms_make_singleton(rel->relid), partner_relid);
+
+	foreach(lc, rel->joininfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+		Relids		required;
+		OpExpr	   *op;
+		Node	   *leftop;
+		Node	   *rightop;
+		Node	   *self;
+		Node	   *other;
+		Oid			candidate;
+		Var		   *var;
+
+		/*
+		 * The clause must be enforced where the two relations are joined.  A
+		 * clause in the ON condition of an outer join to a third relation
+		 * mentions only our two, but it decides only whether the third one
+		 * matches; it filters nothing at our join.
+		 */
+		required = bms_intersect(rinfo->required_relids, root->all_baserels);
+		if (!bms_is_subset(required, pair))
+			continue;
+
+		if (!IsA(rinfo->clause, OpExpr))
+			continue;
+		op = (OpExpr *) rinfo->clause;
+		if (list_length(op->args) != 2)
+			continue;
+
+		leftop = (Node *) linitial(op->args);
+		rightop = (Node *) lsecond(op->args);
+
+		if (match_index_to_operand(leftop, indexcol, index))
+		{
+			self = leftop;
+			other = rightop;
+			candidate = op->opno;
+		}
+		else if (match_index_to_operand(rightop, indexcol, index))
+		{
+			self = rightop;
+			other = leftop;
+			candidate = get_commutator(op->opno);
+			if (!OidIsValid(candidate))
+				continue;
+		}
+		else
+			continue;
+
+		var = rjs_plain_var(root, other);
+		if (var == NULL || var->varno != partner_relid ||
+			var->varnullingrels != NULL)
+			continue;
+		if (!RjsIndexCollMatches(index->indexcollations[indexcol],
+								 op->inputcollid))
+			continue;
+		if (get_op_opfamily_strategy(candidate, index->opfamily[indexcol]) !=
+			BTEqualStrategyNumber)
+			continue;
+
+		*mine = self;
+		*opno = candidate;
+		return other;
+	}
+
+	foreach(lc, root->eq_classes)
+	{
+		EquivalenceClass *ec = (EquivalenceClass *) lfirst(lc);
+		EquivalenceMember *self = NULL;
+		EquivalenceMember *other = NULL;
+		ListCell   *lc2;
+		Oid			candidate;
+
+		if (ec->ec_has_volatile ||
+			!bms_is_member(rel->relid, ec->ec_relids) ||
+			!bms_is_member(partner_relid, ec->ec_relids))
+			continue;
+		if (!list_member_oid(ec->ec_opfamilies, index->opfamily[indexcol]) ||
+			!RjsIndexCollMatches(index->indexcollations[indexcol],
+								 ec->ec_collation))
+			continue;
+
+		foreach(lc2, ec->ec_members)
+		{
+			EquivalenceMember *em = (EquivalenceMember *) lfirst(lc2);
+			Var		   *var;
+
+			if (em->em_is_const)
+				continue;
+			if (match_index_to_operand((Node *) em->em_expr, indexcol, index))
+			{
+				self = em;
+				continue;
+			}
+			var = rjs_plain_var(root, (Node *) em->em_expr);
+			if (var != NULL && var->varno == partner_relid &&
+				var->varnullingrels == NULL)
+				other = em;
+		}
+		if (self == NULL || other == NULL)
+			continue;
+
+		candidate = get_opfamily_member(index->opfamily[indexcol],
+										self->em_datatype,
+										other->em_datatype,
+										BTEqualStrategyNumber);
+		if (!OidIsValid(candidate))
+			continue;
+
+		*mine = (Node *) self->em_expr;
+		*opno = candidate;
+		return (Node *) other->em_expr;
+	}
+
+	return NULL;
+}
+
+/*
+ * Try to bind the leading index column 'indexcol' through a join clause
+ * with the other relation of the pair.
+ *
+ * A composite reference is stored in two or more columns, and both tables
+ * are joined on all of them.  An index on such a reference cannot be probed
+ * for the last column alone.  But if the query says "indexcol =
+ * partner.column", and the statistics show that partner.column takes only a
+ * few values and list all of them, then a value of the join column has a
+ * partner only if it is found in the index under one of those values.  So
+ * we enumerate them.
+ *
+ * On success the scan key is filled, except for its argument; the values
+ * are returned in memory of the current context, *selec is the estimated
+ * fraction of 'rel' whose index column has one of these values, and
+ * *join_selec the estimated selectivity of the binding join clause.
+ */
+static bool
+rjs_enum_scankey(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index,
+				 int indexcol, Index partner_relid, ScanKey skey,
+				 Datum **values, int *nvalues, Selectivity *selec,
+				 Selectivity *join_selec)
+{
+	Node	   *partner;
+	Node	   *mine;
+	Var		   *partner_var;
+	Oid			opno;
+	Oid			lefttype;
+	Oid			righttype;
+	VariableStatData vardata;
+	VariableStatData myvardata;
+	AttStatsSlot sslot;
+	Selectivity sum = 0.0;
+	Selectivity join_sel = 1.0;
+	SpecialJoinInfo sjinfo;
+	bool		ok = false;
+
+	if (rjs_max_prefix_values <= 0)
+		return false;
+
+	partner = rjs_find_partner(root, rel, index, indexcol, partner_relid,
+							   &mine, &opno);
+	if (partner == NULL)
+		return false;
+
+	/* Values of both columns are about to be used */
+	partner_var = rjs_plain_var(root, partner);
+	if (index->indexkeys[indexcol] <= 0 ||
+		!rjs_column_selectable(root, rel->relid, index->indexkeys[indexcol]) ||
+		!rjs_column_selectable(root, partner_var->varno, partner_var->varattno))
+		return false;
+
+	examine_variable(root, partner, 0, &vardata);
+
+	if (HeapTupleIsValid(vardata.statsTuple) &&
+		get_attstatsslot(&sslot, vardata.statsTuple,
+						 STATISTIC_KIND_MCV, InvalidOid,
+						 ATTSTATSSLOT_VALUES))
+	{
+		Form_pg_statistic stats;
+
+		stats = (Form_pg_statistic) GETSTRUCT(vardata.statsTuple);
+
+		/*
+		 * The list must be short and must hold every value of the column:
+		 * ANALYZE then reports the number of distinct values as exactly the
+		 * length of the list.
+		 */
+		if (sslot.nvalues > 0 &&
+			sslot.nvalues <= rjs_max_prefix_values &&
+			stats->stadistinct > 0 &&
+			stats->stadistinct <= sslot.nvalues)
+		{
+			int16		typlen;
+			bool		typbyval;
+			int			i;
+
+			get_typlenbyval(sslot.valuetype, &typlen, &typbyval);
+			*values = (Datum *) palloc(sizeof(Datum) * sslot.nvalues);
+			for (i = 0; i < sslot.nvalues; i++)
+				(*values)[i] = datumCopy(sslot.values[i], typbyval, typlen);
+			*nvalues = sslot.nvalues;
+			ok = true;
+		}
+		free_attstatsslot(&sslot);
+	}
+	ReleaseVariableStats(vardata);
+
+	if (!ok)
+		return false;
+
+	/* The part of our relation that has one of these values */
+	examine_variable(root, mine, 0, &myvardata);
+	for (int i = 0; i < *nvalues; i++)
+		sum += var_eq_const(&myvardata, opno, index->indexcollations[indexcol],
+							(*values)[i], false, true, false);
+	ReleaseVariableStats(myvardata);
+	CLAMP_PROBABILITY(sum);
+	*selec = sum;
+
+	/*
+	 * The selectivity the planner will apply for the binding clause itself.
+	 * Ask the operator's own estimator, as the planner does, so that the
+	 * division in rjs_compute_selectivity cancels it exactly.  Our join
+	 * estimator steps aside meanwhile, which also rules out recursion.
+	 */
+	init_dummy_sjinfo(&sjinfo, bms_make_singleton(rel->relid),
+					  bms_make_singleton(partner_relid));
+	rjs_divisor_depth++;
+	PG_TRY();
+	{
+		join_sel = join_selectivity(root, opno, list_make2(mine, partner),
+									index->indexcollations[indexcol],
+									JOIN_INNER, &sjinfo);
+	}
+	PG_FINALLY();
+	{
+		rjs_divisor_depth--;
+	}
+	PG_END_TRY();
+	CLAMP_PROBABILITY(join_sel);
+	*join_selec = join_sel;
+
+	op_input_types(opno, &lefttype, &righttype);
+	ScanKeyEntryInitialize(skey,
+						   0,
+						   indexcol + 1,
+						   BTEqualStrategyNumber,
+						   righttype,
+						   index->indexcollations[indexcol],
+						   get_opcode(opno),
+						   (Datum) 0);
+	return true;
+}
+
+/*
  * Choose an index of 'rel' in which values of the column 'node' can be
- * looked up with the operator 'opno' ("column opno value"), and build the
- * scan keys.
+ * looked up with the operator 'opno' ("column opno value"), and work out
+ * the scan keys.
  *
  * The column must be a key column of a btree index, and every index column
- * before it must be bound to a constant by the query.  A lookup is then a
- * single descent of the tree.  We never leave a leading column unbound:
- * that would turn the lookup into a skip scan or a full index scan, whose
- * cost is not bounded.
+ * before it must be bound: to a constant of the query, or else to the few
+ * values of the column it is joined to in relation 'partner_relid' (see
+ * rjs_enum_scankey).  A lookup is then a single descent of the tree, or a
+ * few of them.  We never leave a leading column unbound: that would turn
+ * the lookup into a skip scan or a full index scan.
  *
- * On success returns the index, sets *nkeys, and leaves the scan key of the
- * probed column (the last one) to be completed with the value.
+ * Among the usable indexes we prefer the one that needs the fewest
+ * descents per value, and then the one with the most leading columns bound:
+ * its lookups see just the rows that the query's conditions on those columns
+ * select, which is the question being asked.
  */
-static IndexOptInfo *
-rjs_choose_index(RelOptInfo *rel, Node *node, Oid opno, Oid collation,
-				 ScanKeyData *skeys, int *nkeys)
+static bool
+rjs_choose_index(PlannerInfo *root, RelOptInfo *rel, Node *node,
+				 Oid opno, Oid collation, Index partner_relid,
+				 RjsIndexPlan *plan)
 {
-	IndexOptInfo *best = NULL;
+	bool		have_plan = false;
 	ListCell   *lc;
 
 	foreach(lc, rel->indexlist)
 	{
 		IndexOptInfo *index = (IndexOptInfo *) lfirst(lc);
-		ScanKeyData keys[INDEX_MAX_KEYS];
+		RjsIndexPlan cand;
 		Oid			lefttype;
 		Oid			righttype;
 		int			pos;
@@ -364,27 +908,55 @@ rjs_choose_index(RelOptInfo *rel, Node *node, Oid opno, Oid collation,
 		if (pos >= index->nkeycolumns)
 			continue;
 
-		/* Prefer the index that needs the fewest leading columns */
-		if (best != NULL && pos >= *nkeys - 1)
-			continue;
-
 		if (!RjsIndexCollMatches(index->indexcollations[pos], collation))
 			continue;
 		if (get_op_opfamily_strategy(opno, index->opfamily[pos]) !=
 			BTEqualStrategyNumber)
 			continue;
 
-		/* Every leading column must be fixed by a constant */
+		/* Every leading column must be bound */
+		cand.index = index;
+		cand.nkeys = pos + 1;
+		cand.nenum = 0;
+		cand.ncombos = 1;
+		cand.const_sel = 1.0;
+		cand.enum_sel = 1.0;
+		cand.enum_join_sel = 1.0;
 		for (i = 0; i < pos; i++)
 		{
-			if (!rjs_const_scankey(rel, index, i, &keys[i]))
+			Selectivity s;
+			Selectivity js;
+
+			if (rjs_const_scankey(root, rel, index, i, &cand.skeys[i], &s))
+			{
+				cand.const_sel *= s;
+				continue;
+			}
+
+			if (!rjs_enum_scankey(root, rel, index, i, partner_relid,
+								  &cand.skeys[i],
+								  &cand.enumvalues[cand.nenum],
+								  &cand.enumnvalues[cand.nenum],
+								  &s, &js))
+				break;
+			cand.enumkey[cand.nenum] = i;
+			cand.ncombos *= cand.enumnvalues[cand.nenum];
+			cand.nenum++;
+			cand.enum_sel *= s;
+			cand.enum_join_sel *= js;
+			if (cand.ncombos > rjs_max_prefix_values)
 				break;
 		}
 		if (i < pos)
 			continue;
 
+		if (have_plan &&
+			(cand.ncombos > plan->ncombos ||
+			 (cand.ncombos == plan->ncombos && cand.nkeys <= plan->nkeys)))
+			continue;
+
 		op_input_types(opno, &lefttype, &righttype);
-		ScanKeyEntryInitialize(&keys[pos],
+		ScanKeyEntryInitialize(&cand.skeys[pos],
 							   0,
 							   pos + 1,
 							   BTEqualStrategyNumber,
@@ -393,23 +965,33 @@ rjs_choose_index(RelOptInfo *rel, Node *node, Oid opno, Oid collation,
 							   get_opcode(opno),
 							   (Datum) 0);
 
-		memcpy(skeys, keys, sizeof(ScanKeyData) * (pos + 1));
-		*nkeys = pos + 1;
-		best = index;
-
-		if (pos == 0)
-			break;				/* cannot do better */
+		plan->index = cand.index;
+		plan->nkeys = cand.nkeys;
+		memcpy(plan->skeys, cand.skeys, sizeof(ScanKeyData) * cand.nkeys);
+		plan->nenum = cand.nenum;
+		plan->ncombos = cand.ncombos;
+		plan->const_sel = cand.const_sel;
+		plan->enum_sel = cand.enum_sel;
+		plan->enum_join_sel = cand.enum_join_sel;
+		for (i = 0; i < cand.nenum; i++)
+		{
+			plan->enumkey[i] = cand.enumkey[i];
+			plan->enumnvalues[i] = cand.enumnvalues[i];
+			plan->enumvalues[i] = cand.enumvalues[i];
+		}
+		have_plan = true;
 	}
 
-	return best;
+	return have_plan;
 }
 
 /*
  * Look up the most frequent values of one column in an index of the other
  * relation.
  *
- * 'values' and 'freqs' are the MCV list, most frequent first.  The last
- * scan key is the one that takes the value.
+ * 'values' and 'freqs' are the MCV list, most frequent first.  A value is
+ * found if the index has a visible entry for it under any combination of
+ * the enumerated leading columns.
  *
  * Visibility is checked like get_actual_variable_endpoint() does it: with
  * SnapshotNonVacuumable, which accepts everything that is not known dead,
@@ -417,8 +999,7 @@ rjs_choose_index(RelOptInfo *rel, Node *node, Oid opno, Oid collation,
  * hit we stop; the value being looked up then counts as not probed.
  */
 static void
-rjs_probe_index(Oid heapoid, IndexOptInfo *index,
-				ScanKeyData *skeys, int nkeys,
+rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
 				Datum *values, float4 *freqs, int nvalues,
 				RjsProbe *probe)
 {
@@ -436,7 +1017,6 @@ rjs_probe_index(Oid heapoid, IndexOptInfo *index,
 	int			i;
 
 	memset(probe, 0, sizeof(RjsProbe));
-	probe->indexoid = index->indexoid;
 
 	tmpcontext = AllocSetContextCreate(CurrentMemoryContext,
 									   "pg_refjoinsel probe",
@@ -445,7 +1025,7 @@ rjs_probe_index(Oid heapoid, IndexOptInfo *index,
 
 	/* The planner already holds locks on both relations */
 	heapRel = table_open(heapoid, NoLock);
-	indexRel = index_open(index->indexoid, NoLock);
+	indexRel = index_open(plan->index->indexoid, NoLock);
 
 	/* Another session's temporary table cannot be read at all */
 	if (RELATION_IS_OTHER_TEMP(heapRel))
@@ -453,42 +1033,61 @@ rjs_probe_index(Oid heapoid, IndexOptInfo *index,
 
 	slot = table_slot_create(heapRel, NULL);
 	InitNonVacuumableSnapshot(snapshot, GlobalVisTestFor(heapRel));
-	scan = index_beginscan(heapRel, indexRel, &snapshot, NULL, nkeys, 0);
+	scan = index_beginscan(heapRel, indexRel, &snapshot, NULL,
+						   plan->nkeys, 0);
 
 	for (i = 0; i < nvalues && !giveup; i++)
 	{
-		ItemPointer tid;
 		bool		found = false;
+		int			combo;
 
-		CHECK_FOR_INTERRUPTS();
+		plan->skeys[plan->nkeys - 1].sk_argument = values[i];
 
-		skeys[nkeys - 1].sk_argument = values[i];
-		index_rescan(scan, skeys, nkeys, NULL, 0);
-
-		while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL)
+		for (combo = 0; combo < plan->ncombos && !found && !giveup; combo++)
 		{
-			BlockNumber block = ItemPointerGetBlockNumber(tid);
+			ItemPointer tid;
+			int			c = combo;
+			int			e;
 
-			if (VM_ALL_VISIBLE(heapRel, block, &vmbuffer))
+			CHECK_FOR_INTERRUPTS();
+
+			/* Set the enumerated leading columns for this combination */
+			for (e = 0; e < plan->nenum; e++)
 			{
-				found = true;
-				break;
-			}
-			if (index_fetch_heap(scan, slot))
-			{
-				ExecClearTuple(slot);
-				found = true;
-				break;
+				int			n = plan->enumnvalues[e];
+
+				plan->skeys[plan->enumkey[e]].sk_argument =
+					plan->enumvalues[e][c % n];
+				c /= n;
 			}
 
-			/* No visible tuple behind this index entry, try the next one */
-			if (block != last_heap_block)
+			index_rescan(scan, plan->skeys, plan->nkeys, NULL, 0);
+
+			while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL)
 			{
-				last_heap_block = block;
-				if (++nvisited > RJS_VISITED_PAGES_LIMIT)
+				BlockNumber block = ItemPointerGetBlockNumber(tid);
+
+				if (VM_ALL_VISIBLE(heapRel, block, &vmbuffer))
 				{
-					giveup = true;
+					found = true;
 					break;
+				}
+				if (index_fetch_heap(scan, slot))
+				{
+					ExecClearTuple(slot);
+					found = true;
+					break;
+				}
+
+				/* No visible tuple behind this entry, try the next one */
+				if (block != last_heap_block)
+				{
+					last_heap_block = block;
+					if (++nvisited > RJS_VISITED_PAGES_LIMIT)
+					{
+						giveup = true;
+						break;
+					}
 				}
 			}
 		}
@@ -518,12 +1117,306 @@ done:
 	MemoryContextDelete(tmpcontext);
 }
 
+/* Is 'node' the column 'var', possibly relabeled? */
+static bool
+rjs_is_column(Node *node, Var *var)
+{
+	if (node && IsA(node, RelabelType))
+		node = (Node *) ((RelabelType *) node)->arg;
+	return node != NULL && IsA(node, Var) &&
+		((Var *) node)->varlevelsup == 0 &&
+		((Var *) node)->varno == var->varno &&
+		((Var *) node)->varattno == var->varattno;
+}
+
+/*
+ * May the operator be called on MCV values while planning?
+ *
+ * Only if the planner would do so itself: its restriction estimator is one
+ * of those that compare the constant with the MCV values through the
+ * operator (var_eq_const, mcv_selectivity), and its function is immutable.
+ * Anything else may fail on values the query never reaches, return NULL,
+ * or have side effects.
+ */
+static bool
+rjs_operator_is_safe(Oid opno, Oid funcid)
+{
+	switch (get_oprrest(opno))
+	{
+		case F_EQSEL:
+		case F_NEQSEL:
+		case F_SCALARLTSEL:
+		case F_SCALARLESEL:
+		case F_SCALARGTSEL:
+		case F_SCALARGESEL:
+			break;
+		default:
+			return false;
+	}
+	return func_strict(funcid) &&
+		func_volatile(funcid) == PROVOLATILE_IMMUTABLE;
+}
+
+/*
+ * Call a test's function on (a, b).  A NULL result means "does not pass".
+ */
+static bool
+rjs_call_test(RjsValueTest *test, Datum a, Datum b)
+{
+	LOCAL_FCINFO(fcinfo, 2);
+	Datum		result;
+
+	InitFunctionCallInfoData(*fcinfo, &test->proc, 2, test->collation,
+							 NULL, NULL);
+	fcinfo->args[0].value = a;
+	fcinfo->args[0].isnull = false;
+	fcinfo->args[1].value = b;
+	fcinfo->args[1].isnull = false;
+	result = FunctionCallInvoke(fcinfo);
+	if (fcinfo->isnull)
+		return false;
+	return DatumGetBool(result);
+}
+
+/*
+ * If 'clause' is a simple condition on the column 'var' that can be applied
+ * to a value of it, return a test for it; otherwise NULL.
+ *
+ * Only operators that the planner itself evaluates on MCV values are used
+ * (see rjs_operator_is_safe), and they are called just as mcv_selectivity()
+ * calls them: with a value of the column and the constant of the clause.
+ * Nothing else of the user's expression is evaluated.
+ */
+static RjsValueTest *
+rjs_make_value_test(Node *clause, Var *var)
+{
+	RjsValueTest *test;
+
+	if (IsA(clause, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) clause;
+		Node	   *left;
+		Node	   *right;
+		bool		column_left;
+		Const	   *con;
+
+		if (list_length(op->args) != 2 || op->opresulttype != BOOLOID)
+			return NULL;
+		left = (Node *) linitial(op->args);
+		right = (Node *) lsecond(op->args);
+		if (rjs_is_column(left, var) && IsA(right, Const))
+		{
+			column_left = true;
+			con = (Const *) right;
+		}
+		else if (rjs_is_column(right, var) && IsA(left, Const))
+		{
+			column_left = false;
+			con = (Const *) left;
+		}
+		else
+			return NULL;
+		if (con->constisnull)
+			return NULL;
+
+		set_opfuncid(op);
+		if (!rjs_operator_is_safe(op->opno, op->opfuncid))
+			return NULL;
+
+		test = (RjsValueTest *) palloc0(sizeof(RjsValueTest));
+		test->kind = RJS_TEST_OP;
+		fmgr_info(op->opfuncid, &test->proc);
+		test->collation = op->inputcollid;
+		test->column_left = column_left;
+		test->constvalue = con->constvalue;
+		return test;
+	}
+
+	if (IsA(clause, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) clause;
+		Node	   *arrnode;
+		Const	   *con;
+		ArrayType  *arr;
+		int16		elmlen;
+		bool		elmbyval;
+		char		elmalign;
+
+		if (list_length(saop->args) != 2 ||
+			!rjs_is_column((Node *) linitial(saop->args), var))
+			return NULL;
+		arrnode = (Node *) lsecond(saop->args);
+		if (!IsA(arrnode, Const) || ((Const *) arrnode)->constisnull)
+			return NULL;
+		con = (Const *) arrnode;
+
+		set_sa_opfuncid(saop);
+		if (!rjs_operator_is_safe(saop->opno, saop->opfuncid))
+			return NULL;
+
+		arr = DatumGetArrayTypeP(con->constvalue);
+		get_typlenbyvalalign(ARR_ELEMTYPE(arr), &elmlen, &elmbyval, &elmalign);
+
+		test = (RjsValueTest *) palloc0(sizeof(RjsValueTest));
+		test->kind = RJS_TEST_ARRAY;
+		fmgr_info(saop->opfuncid, &test->proc);
+		test->collation = saop->inputcollid;
+		test->use_or = saop->useOr;
+		deconstruct_array(arr, ARR_ELEMTYPE(arr), elmlen, elmbyval, elmalign,
+						  &test->elems, &test->elemnulls, &test->nelems);
+		return test;
+	}
+
+	if (IsA(clause, NullTest))
+	{
+		NullTest   *nt = (NullTest *) clause;
+
+		if (nt->argisrow || !rjs_is_column((Node *) nt->arg, var))
+			return NULL;
+
+		test = (RjsValueTest *) palloc0(sizeof(RjsValueTest));
+		test->kind = RJS_TEST_NULL;
+		test->is_not_null = (nt->nulltesttype == IS_NOT_NULL);
+		return test;
+	}
+
+	return NULL;
+}
+
+/* Does a (non-null) value of the column pass the test? */
+static bool
+rjs_value_passes(RjsValueTest *test, Datum value)
+{
+	switch (test->kind)
+	{
+		case RJS_TEST_OP:
+			return test->column_left ?
+				rjs_call_test(test, value, test->constvalue) :
+				rjs_call_test(test, test->constvalue, value);
+
+		case RJS_TEST_ARRAY:
+			{
+				bool		sawnull = false;
+
+				for (int i = 0; i < test->nelems; i++)
+				{
+					bool		match;
+
+					if (test->elemnulls[i])
+					{
+						sawnull = true;
+						continue;
+					}
+					match = rjs_call_test(test, value, test->elems[i]);
+					if (test->use_or && match)
+						return true;
+					if (!test->use_or && !match)
+						return false;
+				}
+				/* ANY without a match is false or NULL; ALL is NULL if a null was seen */
+				return test->use_or ? false : !sawnull;
+			}
+
+		case RJS_TEST_NULL:
+			return test->is_not_null;
+	}
+	return true;				/* keep compiler quiet */
+}
+
+/*
+ * Apply the restriction clauses of the MCV side to its MCV values.
+ *
+ * Returns in 'outvalues' and 'outfreqs' up to 'limit' MCV values, most
+ * frequent first, that pass the simple clauses on the join column (see
+ * rjs_make_value_test), and in *nexcluded the number of values seen to fail
+ * them.  Fills 'filter'.  Clauses of any other form are ignored here: the
+ * planner treats them as independent of the join column, and so do we.
+ */
+static int
+rjs_apply_filter(PlannerInfo *root, RelOptInfo *relM, Var *varM,
+				 AttStatsSlot *sslot, int limit,
+				 Datum *outvalues, float4 *outfreqs, int *nexcluded,
+				 RjsFilter *filter)
+{
+	List	   *tests = NIL;
+	ListCell   *lc;
+	int			nout = 0;
+	int			ntest;
+	int			i;
+
+	filter->have_same = false;
+	filter->same_sel = 1.0;
+	filter->mass_excluded = 0.0;
+	*nexcluded = 0;
+
+	foreach(lc, relM->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+		RjsValueTest *test;
+
+		if (rinfo->pseudoconstant)
+			continue;
+		test = rjs_make_value_test((Node *) rinfo->clause, varM);
+		if (test == NULL)
+			continue;
+
+		tests = lappend(tests, test);
+		filter->same_sel *= clause_selectivity(root, (Node *) rinfo, 0,
+											   JOIN_INNER, NULL);
+		filter->have_same = true;
+	}
+
+	ntest = tests == NIL ? Min(sslot->nvalues, limit) :
+		Min(sslot->nvalues, limit * RJS_FILTER_FACTOR);
+
+	for (i = 0; i < ntest && nout < limit; i++)
+	{
+		bool		pass = true;
+
+		foreach(lc, tests)
+		{
+			if (!rjs_value_passes((RjsValueTest *) lfirst(lc),
+								  sslot->values[i]))
+			{
+				pass = false;
+				break;
+			}
+		}
+
+		if (pass)
+		{
+			outvalues[nout] = sslot->values[i];
+			outfreqs[nout] = sslot->numbers[i];
+			nout++;
+		}
+		else
+		{
+			(*nexcluded)++;
+			filter->mass_excluded += sslot->numbers[i];
+		}
+	}
+
+	foreach(lc, tests)
+	{
+		RjsValueTest *test = (RjsValueTest *) lfirst(lc);
+
+		if (test->elems)
+			pfree(test->elems);
+		if (test->elemnulls)
+			pfree(test->elemnulls);
+	}
+	list_free_deep(tests);
+
+	return nout;
+}
+
 /*
  * Turn the probe result into a join selectivity.
  *
  * M is the side with the MCV list, P the probed side.  P has no MCV list,
  * so each of its ndP distinct values is taken to hold (1 - nullP) / ndP of
- * its rows.  The selectivity is the sum over values of freqM(v) * freqP(v):
+ * its rows.  The selectivity is the sum over values of freqM(v) * freqP(v).
+ * Let F be the fraction of M's rows that have a partner in P:
  *
  *	 - probed values that were found contribute their exact frequency in M;
  *	 - probed values that were not found contribute nothing;
@@ -533,47 +1426,117 @@ done:
  *
  * With no information, 'match' is what eqjoinsel() assumes: the smaller set
  * of remaining values is contained in the larger one.  In 'extrapolate'
- * mode it is further limited by the hit ratio seen in the probes, with one
- * pseudo-hit added so that a handful of misses does not zero the estimate.
+ * mode, and if enough values were probed, it is further limited by the hit
+ * ratio of the probes, with one pseudo-hit added.
  *
- * With zero probes this is exactly eqjoinsel's 1 / max(ndM, ndP) formula.
+ * The statistics of M are as old as its last ANALYZE, while the probes see
+ * the table as it is now.  So even if the MCV list covers the whole column
+ * and nothing was found, we do not conclude that the join is empty: F is
+ * never taken to be less than the frequency of the rarest value of the list
+ * (capped at RJS_MAX_FLOOR) times the containment 'match', as if one such
+ * value had appeared since and had a partner as likely as any other
+ * remaining value.
+ *
+ * Conditions of M on the join column have already been applied to the MCV
+ * values by the caller: 'avail' is the fraction of M that passes them (or
+ * 1 - nullM if there are none).  The caller then divides by their
+ * selectivity through 'divisor', because the planner applies those
+ * conditions to M's row count itself.
+ *
+ * Conditions of M on other columns are taken to be independent of the
+ * join column, as the planner takes them.  If they in fact remove the rows
+ * whose values were not found, the missing mass is subtracted twice.
+ *
+ * Leading index columns bound by constants restrict the probes to a part
+ * of P with ndP_const distinct values; the selectivity is then relative to
+ * the rows of that part, which is what the planner needs, since it applies
+ * the constant conditions to P itself.  A value of M that exists somewhere
+ * in P is in that part with probability ndP_const / ndP.
+ *
+ * Leading index columns bound by enumerated values come from join clauses
+ * that the planner estimates separately and multiplies with ours.  For a
+ * composite reference the join column determines the enumerated columns,
+ * so those clauses filter nothing that ours has not already counted: their
+ * selectivity is part of 'divisor' too.  'ndP_enum' is the number
+ * of distinct values in the part of P that has the enumerated values; the
+ * remaining values of M can only be among those.
+ *
+ * With zero probes and no bound columns this is exactly eqjoinsel's
+ * 1 / max(ndM, ndP) formula.
  */
 static Selectivity
-rjs_compute_selectivity(const RjsProbe *probe,
-						double ndM, double nullM,
-						double ndP, double nullP)
+rjs_compute_selectivity(const RjsProbe *probe, double minfreq,
+						double ndM, double avail,
+						double ndP, double ndP_const, double ndP_enum,
+						double nullP, Selectivity divisor)
 {
 	double		rest;
 	double		ndM_rest;
 	double		ndP_rest;
 	double		match;
+	double		match_containment;
+	double		F;
 	Selectivity selec;
 
 	ndM = Max(ndM, 1.0);
 	ndP = Max(ndP, 1.0);
+	ndP_const = Min(Max(ndP_const, 1.0), ndP);
+	ndP_enum = Min(Max(ndP_enum, 1.0), ndP_const);
 
-	rest = Max(1.0 - nullM - probe->mass_probed, 0.0);
-	ndM_rest = Max(ndM - probe->nprobed, 0.0);
-	ndP_rest = Max(ndP - probe->nfound, 0.0);
+	rest = Max(avail - probe->mass_probed, 0.0);
+	ndM_rest = Max(ndM - probe->nprobed - probe->nexcluded, 1.0);
+	/*
+	 * Compare in whole-P terms: the subset fraction ndP_const / ndP is
+	 * applied once, below.  The enumerated values still bound what the
+	 * remaining values of M can find.
+	 */
+	ndP_rest = Max(ndP_enum * (ndP / ndP_const) - probe->nfound, 0.0);
 
-	if (ndP_rest <= 0.0)
-		match = 0.0;			/* every value of P is already matched */
-	else if (ndM_rest <= ndP_rest)
+	if (ndM_rest <= ndP_rest)
 		match = 1.0;
 	else
 		match = ndP_rest / ndM_rest;
+	match *= ndP_const / ndP;
+	match_containment = match;
 
-	if (rjs_tail == RJS_TAIL_EXTRAPOLATE)
+	if (rjs_tail == RJS_TAIL_EXTRAPOLATE &&
+		probe->nprobed >= RJS_MIN_EXTRAPOLATE_PROBES)
 	{
 		double		hit = (probe->nfound + 1.0) / (probe->nprobed + 1.0);
 
 		match = Min(match, hit);
 	}
 
-	selec = (1.0 - nullP) / ndP * (probe->mass_found + rest * match);
+	F = probe->mass_found + rest * match;
+
+	if (probe->nprobed > 0)
+		F = Max(F, Min(minfreq, RJS_MAX_FLOOR) * match_containment);
+	F = Min(F, Max(avail, 0.0));
+
+	selec = (1.0 - nullP) / ndP_const * F;
+	if (divisor > 0.0)
+		selec /= divisor;
 	CLAMP_PROBABILITY(selec);
 
 	return selec;
+}
+
+/*
+ * Number of distinct values expected among a fraction 'frac' of a relation
+ * with 'tuples' rows and 'nd' distinct values, each equally frequent.  The
+ * same formula as in estimate_num_groups().
+ */
+static double
+rjs_subset_ndistinct(double nd, double tuples, Selectivity frac)
+{
+	double		result;
+
+	if (frac >= 1.0 || nd <= 1.0 || tuples <= 0.0)
+		return nd;
+
+	tuples = Max(tuples, nd);
+	result = nd * (1.0 - pow(1.0 - frac, tuples / nd));
+	return clamp_row_est(result);
 }
 
 static double
@@ -587,17 +1550,15 @@ rjs_nullfrac(VariableStatData *vardata)
 static void
 rjs_trace_skip(PlannerInfo *root, Var *var1, Var *var2, const char *reason)
 {
-	if (!rjs_trace)
-		return;
+	Oid			relid1 = planner_rt_fetch(var1->varno, root)->relid;
+	Oid			relid2 = planner_rt_fetch(var2->varno, root)->relid;
 
 	ereport(NOTICE,
 			(errmsg("pg_refjoinsel: %s.%s = %s.%s: not applied (%s)",
-					get_rel_name(planner_rt_fetch(var1->varno, root)->relid),
-					get_attname(planner_rt_fetch(var1->varno, root)->relid,
-								var1->varattno, false),
-					get_rel_name(planner_rt_fetch(var2->varno, root)->relid),
-					get_attname(planner_rt_fetch(var2->varno, root)->relid,
-								var2->varattno, false),
+					get_rel_name(relid1),
+					get_attname(relid1, var1->varattno, false),
+					get_rel_name(relid2),
+					get_attname(relid2, var2->varattno, false),
 					reason)));
 }
 
@@ -618,57 +1579,59 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 	VariableStatData vardata2;
 	VariableStatData *vardataM;
 	VariableStatData *vardataP;
-	AttStatsSlot sslot1;
-	AttStatsSlot sslot2;
-	AttStatsSlot *sslotM;
-	bool		have_mcv1 = false;
-	bool		have_mcv2 = false;
+	AttStatsSlot sslot;
+	bool		have_slot = false;
+	bool		have_mcv1;
+	bool		have_mcv2;
 	bool		applied = false;
 	const char *reason = NULL;
+	Var		   *varM;
 	Node	   *nodeP;
 	Oid			opnoP;
-	IndexOptInfo *index;
-	ScanKeyData skeys[INDEX_MAX_KEYS];
-	int			nkeys = 0;
+	RjsIndexPlan plan;
 	RjsProbe	probe;
-	bool		isdefault;
+	bool		isdefaultM;
+	bool		isdefaultP;
 	double		ndM;
 	double		ndP;
+	RjsFilter	filter;
+	Datum	   *pvalues = NULL;
+	float4	   *pfreqs = NULL;
+	int			npass;
+	int			nexcluded;
+	double		avail;
+	double		tuplesP;
+	Selectivity divisor;
 
-	memset(&sslot1, 0, sizeof(sslot1));
-	memset(&sslot2, 0, sizeof(sslot2));
+	/*
+	 * Check the privileges before anything else, and before any message
+	 * that depends on the data.
+	 */
+	if (!rjs_column_selectable(root, var1->varno, var1->varattno) ||
+		!rjs_column_selectable(root, var2->varno, var2->varattno))
+	{
+		if (rjs_trace)
+			rjs_trace_skip(root, var1, var2,
+						   "no privilege to read the columns");
+		return false;
+	}
 
 	examine_variable(root, node1, 0, &vardata1);
 	examine_variable(root, node2, 0, &vardata2);
 
-	if (!rjs_rel_is_probeable(root, vardata1.rel) ||
-		!rjs_rel_is_probeable(root, vardata2.rel))
-	{
-		/* No trace: the columns may not even belong to tables */
-		goto cleanup;
-	}
-
 	/*
-	 * The MCV values of one table are used to look into the other one, and
-	 * the outcome shows in the row estimates.  Insist on the right to read
-	 * both columns in full, so that nothing is revealed that the user could
-	 * not have found out with a query.
+	 * Two values that differ may be equal under a non-deterministic
+	 * collation.  Counting hits and frequencies per value would then be
+	 * wrong.
 	 */
-	if (!vardata1.acl_ok || !vardata2.acl_ok)
+	if (OidIsValid(collation) && !get_collation_isdeterministic(collation))
 	{
-		reason = "no privilege to read the columns";
+		reason = "non-deterministic collation";
 		goto cleanup;
 	}
 
-	if (HeapTupleIsValid(vardata1.statsTuple))
-		have_mcv1 = get_attstatsslot(&sslot1, vardata1.statsTuple,
-									 STATISTIC_KIND_MCV, InvalidOid,
-									 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
-	if (HeapTupleIsValid(vardata2.statsTuple))
-		have_mcv2 = get_attstatsslot(&sslot2, vardata2.statsTuple,
-									 STATISTIC_KIND_MCV, InvalidOid,
-									 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
-
+	have_mcv1 = rjs_has_mcv(&vardata1);
+	have_mcv2 = rjs_has_mcv(&vardata2);
 	if (have_mcv1 == have_mcv2)
 	{
 		/* eqjoinsel() matches the two lists itself, or has nothing to use */
@@ -681,7 +1644,7 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 		/* Side 2 is probed: need the operator in "column2 op value" form */
 		vardataM = &vardata1;
 		vardataP = &vardata2;
-		sslotM = &sslot1;
+		varM = var1;
 		nodeP = node2;
 		opnoP = get_commutator(opno);
 		if (!OidIsValid(opnoP))
@@ -694,63 +1657,114 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 	{
 		vardataM = &vardata2;
 		vardataP = &vardata1;
-		sslotM = &sslot2;
+		varM = var2;
 		nodeP = node1;
 		opnoP = opno;
 	}
 
-	if (sslotM->nvalues <= 0 || sslotM->nvalues != sslotM->nnumbers)
+	if (!rjs_rel_is_probeable(root, vardataP->rel))
 	{
-		reason = "no MCV list";
+		reason = "the side without MCV list is not a plain table";
 		goto cleanup;
 	}
 
-	index = rjs_choose_index(vardataP->rel, nodeP, opnoP, collation,
-							 skeys, &nkeys);
-	if (index == NULL)
+	if (!rjs_eclass_allows(root, var1, var2))
+	{
+		reason = "equated to another column without MCV list";
+		goto cleanup;
+	}
+
+	/* Default numbers of distinct values would only amplify the error */
+	ndM = get_variable_numdistinct(vardataM, &isdefaultM);
+	ndP = get_variable_numdistinct(vardataP, &isdefaultP);
+	if (isdefaultM || isdefaultP)
+	{
+		reason = "number of distinct values is unknown";
+		goto cleanup;
+	}
+
+	if (!rjs_choose_index(root, vardataP->rel, nodeP, opnoP, collation,
+						  vardataM->rel->relid, &plan))
 	{
 		reason = "no usable index";
 		goto cleanup;
 	}
 
+	have_slot = get_attstatsslot(&sslot, vardataM->statsTuple,
+								 STATISTIC_KIND_MCV, InvalidOid,
+								 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+	if (!have_slot || sslot.nvalues <= 0 || sslot.nvalues != sslot.nnumbers)
+	{
+		reason = "no MCV list";
+		goto cleanup;
+	}
+
+	/* Only the values that pass M's own conditions can reach the join */
+	pvalues = (Datum *) palloc(sizeof(Datum) * rjs_max_probes);
+	pfreqs = (float4 *) palloc(sizeof(float4) * rjs_max_probes);
+	npass = rjs_apply_filter(root, vardataM->rel, varM, &sslot, rjs_max_probes,
+							 pvalues, pfreqs, &nexcluded, &filter);
+	if (npass == 0)
+	{
+		reason = "no MCV value passes the conditions on the column";
+		goto cleanup;
+	}
+
 	rjs_probe_index(planner_rt_fetch(vardataP->rel->relid, root)->relid,
-					index, skeys, nkeys,
-					sslotM->values, sslotM->numbers,
-					Min(sslotM->nvalues, rjs_max_probes),
-					&probe);
+					&plan, pvalues, pfreqs, npass, &probe);
 	if (probe.nprobed == 0)
 	{
 		reason = "no value could be probed";
 		goto cleanup;
 	}
+	probe.nexcluded = nexcluded;
 
-	ndM = get_variable_numdistinct(vardataM, &isdefault);
-	ndP = get_variable_numdistinct(vardataP, &isdefault);
+	/*
+	 * The part of M that passes its conditions on the join column: the
+	 * planner's estimate, but no more than what the MCV list leaves after
+	 * the values those conditions reject.
+	 */
+	avail = 1.0 - rjs_nullfrac(vardataM);
+	if (filter.have_same)
+		avail = Min(filter.same_sel, Max(avail - filter.mass_excluded, 0.0));
+	divisor = (filter.have_same ? filter.same_sel : 1.0) * plan.enum_join_sel;
+	tuplesP = vardataP->rel->tuples;
 
 	*selec = rjs_compute_selectivity(&probe,
-									 ndM, rjs_nullfrac(vardataM),
-									 ndP, rjs_nullfrac(vardataP));
+									 sslot.numbers[sslot.nvalues - 1],
+									 ndM, avail,
+									 ndP,
+									 rjs_subset_ndistinct(ndP, tuplesP,
+														  plan.const_sel),
+									 rjs_subset_ndistinct(ndP, tuplesP,
+														  plan.const_sel *
+														  plan.enum_sel),
+									 rjs_nullfrac(vardataP),
+									 divisor);
 	applied = true;
 
 	if (rjs_trace)
 	{
-		Var		   *varM = have_mcv1 ? var1 : var2;
 		Oid			relM = planner_rt_fetch(varM->varno, root)->relid;
 
 		ereport(NOTICE,
 				(errmsg("pg_refjoinsel: %s.%s in index %s: probed %d, found %d",
 						get_rel_name(relM),
 						get_attname(relM, varM->varattno, false),
-						get_rel_name(probe.indexoid),
+						get_rel_name(plan.index->indexoid),
 						probe.nprobed, probe.nfound)));
 	}
 
 cleanup:
-	if (!applied && reason != NULL)
+	if (!applied && reason != NULL && rjs_trace)
 		rjs_trace_skip(root, var1, var2, reason);
 
-	free_attstatsslot(&sslot1);
-	free_attstatsslot(&sslot2);
+	if (pvalues)
+		pfree(pvalues);
+	if (pfreqs)
+		pfree(pfreqs);
+	if (have_slot)
+		free_attstatsslot(&sslot);
 	ReleaseVariableStats(vardata1);
 	ReleaseVariableStats(vardata2);
 
@@ -788,7 +1802,12 @@ rjs_pair_selectivity(PlannerInfo *root, Oid opno, Oid collation,
 
 		opno = get_commutator(opno);
 		if (!OidIsValid(opno))
+		{
+			if (rjs_trace)
+				rjs_trace_skip(root, rvar, lvar,
+							   "operator has no commutator");
 			return false;
+		}
 		left = right;
 		right = tmpnode;
 		lvar = rvar;
@@ -828,6 +1847,35 @@ rjs_pair_selectivity(PlannerInfo *root, Oid opno, Oid collation,
 }
 
 /*
+ * Does the clause connect the inside of a semi or anti join with its
+ * outside?  The planner then estimates it for the semi or anti join, and
+ * also as an inner join when it works out the semi/anti join factors
+ * (compute_semi_anti_join_factors() passes a made-up inner join).
+ */
+static bool
+rjs_crosses_semijoin(PlannerInfo *root, Node *left, Node *right)
+{
+	Var		   *lvar = rjs_plain_var(root, left);
+	Var		   *rvar = rjs_plain_var(root, right);
+	ListCell   *lc;
+
+	if (lvar == NULL || rvar == NULL)
+		return false;
+
+	foreach(lc, root->join_info_list)
+	{
+		SpecialJoinInfo *sj = (SpecialJoinInfo *) lfirst(lc);
+
+		if (sj->jointype != JOIN_SEMI && sj->jointype != JOIN_ANTI)
+			continue;
+		if (bms_is_member(lvar->varno, sj->syn_righthand) !=
+			bms_is_member(rvar->varno, sj->syn_righthand))
+			return true;
+	}
+	return false;
+}
+
+/*
  * Join selectivity estimator.  Signature and meaning are those of
  * eqjoinsel().
  */
@@ -837,40 +1885,35 @@ pg_refjoinsel_join(PG_FUNCTION_ARGS)
 	PlannerInfo *root = (PlannerInfo *) PG_GETARG_POINTER(0);
 	Oid			operator = PG_GETARG_OID(1);
 	List	   *args = (List *) PG_GETARG_POINTER(2);
-	JoinType	jointype = (JoinType) PG_GETARG_INT16(3);
+	SpecialJoinInfo *sjinfo = (SpecialJoinInfo *) PG_GETARG_POINTER(4);
 	Oid			collation = PG_GET_COLLATION();
 	Selectivity selec;
-	Datum		base;
 
-	base = DirectFunctionCall5Coll(eqjoinsel, collation,
+	/*
+	 * Like eqjoinsel(), go by the join type in sjinfo and not by the
+	 * jointype argument.  Semi and anti joins ask a different question
+	 * (what fraction of the outer rows has a partner), which eqjoinsel()
+	 * answers with a different formula.  Leave them alone, including the
+	 * inner-join estimate the planner asks for while costing them.
+	 */
+	if (rjs_enable && rjs_max_probes > 0 && rjs_divisor_depth == 0 &&
+		list_length(args) == 2 &&
+		(sjinfo->jointype == JOIN_INNER ||
+		 sjinfo->jointype == JOIN_LEFT ||
+		 sjinfo->jointype == JOIN_FULL) &&
+		!rjs_crosses_semijoin(root, (Node *) linitial(args),
+							  (Node *) lsecond(args)) &&
+		rjs_pair_selectivity(root, operator, collation,
+							 (Node *) linitial(args), (Node *) lsecond(args),
+							 &selec))
+		PG_RETURN_FLOAT8((float8) selec);
+
+	return DirectFunctionCall5Coll(eqjoinsel, collation,
 								   PG_GETARG_DATUM(0),
 								   PG_GETARG_DATUM(1),
 								   PG_GETARG_DATUM(2),
 								   PG_GETARG_DATUM(3),
 								   PG_GETARG_DATUM(4));
-
-	if (!rjs_enable || rjs_max_probes <= 0)
-		PG_RETURN_DATUM(base);
-
-	/*
-	 * Semi and anti joins ask a different question (what fraction of the
-	 * outer rows has a partner), which eqjoinsel() answers with a different
-	 * formula.  Leave them alone.
-	 */
-	if (jointype != JOIN_INNER &&
-		jointype != JOIN_LEFT &&
-		jointype != JOIN_FULL)
-		PG_RETURN_DATUM(base);
-
-	if (list_length(args) != 2)
-		PG_RETURN_DATUM(base);
-
-	if (rjs_pair_selectivity(root, operator, collation,
-							 (Node *) linitial(args), (Node *) lsecond(args),
-							 &selec))
-		PG_RETURN_FLOAT8((float8) selec);
-
-	PG_RETURN_DATUM(base);
 }
 
 /*
@@ -893,35 +1936,28 @@ pg_refjoinsel_restrict(PG_FUNCTION_ARGS)
 	int			varRelid = PG_GETARG_INT32(3);
 	Oid			collation = PG_GET_COLLATION();
 	Selectivity selec;
-	Datum		base;
-	Var		   *lvar;
-	Var		   *rvar;
 
-	base = DirectFunctionCall4Coll(eqsel, collation,
+	if (rjs_enable && rjs_max_probes > 0 &&
+		varRelid != 0 && list_length(args) == 2)
+	{
+		Var		   *lvar = rjs_plain_var(root, (Node *) linitial(args));
+		Var		   *rvar = rjs_plain_var(root, (Node *) lsecond(args));
+
+		/* One side belongs to varRelid, the other to a different relation */
+		if (lvar != NULL && rvar != NULL &&
+			((int) lvar->varno == varRelid) != ((int) rvar->varno == varRelid) &&
+			rjs_pair_selectivity(root, operator, collation,
+								 (Node *) linitial(args),
+								 (Node *) lsecond(args),
+								 &selec))
+			PG_RETURN_FLOAT8((float8) selec);
+	}
+
+	return DirectFunctionCall4Coll(eqsel, collation,
 								   PG_GETARG_DATUM(0),
 								   PG_GETARG_DATUM(1),
 								   PG_GETARG_DATUM(2),
 								   PG_GETARG_DATUM(3));
-
-	if (!rjs_enable || rjs_max_probes <= 0)
-		PG_RETURN_DATUM(base);
-
-	if (varRelid == 0 || list_length(args) != 2)
-		PG_RETURN_DATUM(base);
-
-	/* One side must belong to varRelid, the other to a different relation */
-	lvar = rjs_plain_var(root, (Node *) linitial(args));
-	rvar = rjs_plain_var(root, (Node *) lsecond(args));
-	if (lvar == NULL || rvar == NULL ||
-		((int) lvar->varno == varRelid) == ((int) rvar->varno == varRelid))
-		PG_RETURN_DATUM(base);
-
-	if (rjs_pair_selectivity(root, operator, collation,
-							 (Node *) linitial(args), (Node *) lsecond(args),
-							 &selec))
-		PG_RETURN_FLOAT8((float8) selec);
-
-	PG_RETURN_DATUM(base);
 }
 
 void
@@ -941,7 +1977,19 @@ _PG_init(void)
 							"Zero disables probing.",
 							&rjs_max_probes,
 							32,
-							0, 10000,
+							0, 1000,
+							PGC_USERSET,
+							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pg_refjoinsel.max_prefix_values",
+							"Maximum number of value combinations tried for leading index columns.",
+							"A leading index column that the query joins to a column with at "
+							"most this many distinct values is probed with each of them. "
+							"Zero requires all leading columns to be bound by constants.",
+							&rjs_max_prefix_values,
+							4,
+							0, 64,
 							PGC_USERSET,
 							0,
 							NULL, NULL, NULL);
@@ -952,7 +2000,7 @@ _PG_init(void)
 							 "set of values is contained in the larger one; \"extrapolate\" "
 							 "additionally applies the hit ratio of the probes.",
 							 &rjs_tail,
-							 RJS_TAIL_EXTRAPOLATE,
+							 RJS_TAIL_CONTAINMENT,
 							 rjs_tail_options,
 							 PGC_USERSET,
 							 0,

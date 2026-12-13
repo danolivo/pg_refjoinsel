@@ -1,0 +1,807 @@
+--
+-- basic: the refinement on bytea columns.  Row estimates are checked against
+-- values derived by hand from the formula in rjs_compute_selectivity(), for
+-- tables small enough that ANALYZE reads every row.
+--
+-- Start from a known state even if an earlier test file failed half-way,
+-- then create the extension (in schema public), the schema rjs for the test
+-- objects, and the helpers:
+--   CALL trace(query)    plans the query with pg_refjoinsel.trace = on
+--   est(query)           row estimate of the top plan node
+--   explain_rows(query)  EXPLAIN with the row estimate of every node
+--   plan_cost(query), plan_cost_disabled(query)  total cost, for comparisons
+--   k(n)                 two-byte bytea key number n
+-- Messages are shown in terse form (no CONTEXT lines).
+\set ECHO none
+--
+-- fact.x holds three frequent values and a tail of unique ones:
+--   k(1) 400 rows, k(2) 300 rows, k(3) 150 rows, k(1001) .. k(1150) once each
+-- so the MCV list is {k(1), k(2), k(3)} with frequencies 0.4, 0.3, 0.15, the
+-- rest has frequency 0.15, and there are 153 distinct values.
+--
+CREATE TABLE fact (id int, x bytea) WITH (autovacuum_enabled = off);
+INSERT INTO fact SELECT g, k(1) FROM generate_series(1, 400) g;
+INSERT INTO fact SELECT g, k(2) FROM generate_series(401, 700) g;
+INSERT INTO fact SELECT g, k(3) FROM generate_series(701, 850) g;
+INSERT INTO fact SELECT g, k(150 + g) FROM generate_series(851, 1000) g;
+CREATE INDEX fact_x ON fact (x);
+-- The dimension tables have unique keys, hence no MCV list:
+--   dim_some   200 keys: k(1), k(3) and k(1001) .. k(1198); k(2) is missing
+--   dim_all    200 keys: k(1), k(2), k(3) and k(1001) .. k(1197)
+--   dim_none   200 keys: k(1001) .. k(1200), none of the frequent ones
+--   dim_heavy    5 keys: k(1), k(2), k(3) and two that fact does not have
+CREATE TABLE dim_some (y bytea PRIMARY KEY, n int) WITH (autovacuum_enabled = off);
+INSERT INTO dim_some VALUES (k(1), 1), (k(3), 3);
+INSERT INTO dim_some SELECT k(1000 + g), g FROM generate_series(1, 198) g;
+CREATE TABLE dim_all (y bytea PRIMARY KEY, n int) WITH (autovacuum_enabled = off);
+INSERT INTO dim_all VALUES (k(1), 1), (k(2), 2), (k(3), 3);
+INSERT INTO dim_all SELECT k(1000 + g), g FROM generate_series(1, 197) g;
+CREATE TABLE dim_none (y bytea PRIMARY KEY, n int) WITH (autovacuum_enabled = off);
+INSERT INTO dim_none SELECT k(1000 + g), g FROM generate_series(1, 200) g;
+CREATE TABLE dim_heavy (y bytea PRIMARY KEY, n int) WITH (autovacuum_enabled = off);
+INSERT INTO dim_heavy VALUES (k(1), 1), (k(2), 2), (k(3), 3), (k(9001), 4), (k(9002), 5);
+ANALYZE fact, dim_some, dim_all, dim_none, dim_heavy;
+SELECT tablename, attname, null_frac, n_distinct, most_common_vals, most_common_freqs
+  FROM pg_stats
+ WHERE schemaname = 'rjs' AND attname IN ('x', 'y')
+ ORDER BY tablename;
+ tablename | attname | null_frac | n_distinct |        most_common_vals         | most_common_freqs 
+-----------+---------+-----------+------------+---------------------------------+-------------------
+ dim_all   | y       |         0 |         -1 |                                 | 
+ dim_heavy | y       |         0 |         -1 |                                 | 
+ dim_none  | y       |         0 |         -1 |                                 | 
+ dim_some  | y       |         0 |         -1 |                                 | 
+ fact      | x       |         0 |     -0.153 | {"\\x0001","\\x0002","\\x0003"} | {0.4,0.3,0.15}
+(5 rows)
+
+-- what the joins really return
+SELECT (SELECT count(*) FROM fact f JOIN dim_some d ON f.x = d.y) AS dim_some,
+       (SELECT count(*) FROM fact f JOIN dim_all d ON f.x = d.y) AS dim_all,
+       (SELECT count(*) FROM fact f JOIN dim_none d ON f.x = d.y) AS dim_none,
+       (SELECT count(*) FROM fact f JOIN dim_heavy d ON f.x = d.y) AS dim_heavy;
+ dim_some | dim_all | dim_none | dim_heavy 
+----------+---------+----------+-----------
+      700 |    1000 |      150 |       850
+(1 row)
+
+--
+-- Not attached: no trace, standard estimates.
+--   rows(fact) * rows(dim) / max(nd_fact, nd_dim) = 1000 * 200 / 200 = 1000
+--   and for dim_heavy 1000 * 5 / 153 = 32.7
+--
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y');
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS dim_some,
+       est('SELECT * FROM fact f JOIN dim_all d ON f.x = d.y') AS dim_all,
+       est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS dim_none,
+       est('SELECT * FROM fact f JOIN dim_heavy d ON f.x = d.y') AS dim_heavy;
+ dim_some | dim_all | dim_none | dim_heavy 
+----------+---------+----------+-----------
+     1000 |    1000 |     1000 |        33
+(1 row)
+
+--
+-- Attached (the join estimator only)
+--
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | f
+(1 row)
+
+-- The MCV side on the left and on the right of the operator, and first and
+-- second in the FROM list: always one line, naming the MCV column and the
+-- index that was probed.
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 3, found 2
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON d.y = f.x');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 3, found 2
+CALL trace('SELECT * FROM dim_some d JOIN fact f ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 3, found 2
+CALL trace('SELECT * FROM dim_some d JOIN fact f ON d.y = f.x');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 3, found 2
+CALL trace('SELECT * FROM fact f, dim_some d WHERE f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 3, found 2
+CALL trace('SELECT * FROM fact f CROSS JOIN dim_some d WHERE d.y = f.x AND f.id > 0');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 3, found 2
+-- found all, found none, found all of a small table
+CALL trace('SELECT * FROM fact f JOIN dim_all d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_all_pkey: probed 3, found 3
+CALL trace('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_none_pkey: probed 3, found 0
+CALL trace('SELECT * FROM fact f JOIN dim_heavy d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_heavy_pkey: probed 3, found 3
+--
+-- Estimates.
+--
+-- selectivity = (1 - nullP) / ndP * F, where
+--   F     = mass_found + rest * match, but not less than
+--           min(last MCV frequency, 0.1) * match = 0.1 * match here
+--   rest  = 1 - nullM - mass_probed = 0.15
+--   match = 1 if ndM - probed <= ndP - found, else the ratio of the two
+-- (with fewer than ten values probed the hit ratio is not applied, so the
+-- two tail modes give the same result; the default mode is containment).
+--
+-- dim_some:  (0.4 + 0.15 + 0.15 * 1) / 200      = 0.0035   -> 700
+-- dim_all:   (0.85 + 0.15 * 1) / 200            = 0.005    -> 1000
+-- dim_none:  (0.0 + 0.15 * 1) / 200             = 0.00075  -> 150
+-- dim_heavy: (0.85 + 0.15 * 2/150) / 5          = 0.1704   -> 852
+--
+SHOW pg_refjoinsel.tail;
+ pg_refjoinsel.tail 
+--------------------
+ containment
+(1 row)
+
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS dim_some,
+       est('SELECT * FROM fact f JOIN dim_all d ON f.x = d.y') AS dim_all,
+       est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS dim_none,
+       est('SELECT * FROM fact f JOIN dim_heavy d ON f.x = d.y') AS dim_heavy;
+ dim_some | dim_all | dim_none | dim_heavy 
+----------+---------+----------+-----------
+      700 |    1000 |      150 |       852
+(1 row)
+
+-- the same with the operands or the tables swapped
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON d.y = f.x') AS swapped_op,
+       est('SELECT * FROM dim_some d JOIN fact f ON f.x = d.y') AS swapped_rel,
+       est('SELECT * FROM dim_some d, fact f WHERE d.y = f.x') AS swapped_both;
+ swapped_op | swapped_rel | swapped_both 
+------------+-------------+--------------
+        700 |         700 |          700
+(1 row)
+
+SET pg_refjoinsel.tail = extrapolate;
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS dim_some,
+       est('SELECT * FROM fact f JOIN dim_all d ON f.x = d.y') AS dim_all,
+       est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS dim_none,
+       est('SELECT * FROM fact f JOIN dim_heavy d ON f.x = d.y') AS dim_heavy;
+ dim_some | dim_all | dim_none | dim_heavy 
+----------+---------+----------+-----------
+      700 |    1000 |      150 |       852
+(1 row)
+
+RESET pg_refjoinsel.tail;
+--
+-- max_probes
+--
+-- 0: no probing at all, no trace, the standard estimate
+SET pg_refjoinsel.max_probes = 0;
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y');
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS dim_some,
+       est('SELECT * FROM fact f JOIN dim_heavy d ON f.x = d.y') AS dim_heavy;
+ dim_some | dim_heavy 
+----------+-----------
+     1000 |        33
+(1 row)
+
+-- 1: only k(1) is looked up
+--   dim_some (found):     (0.4 + 0.6 * 1) / 200 -> 1000
+--   dim_none (not found): (0.0 + 0.6 * 1) / 200 -> 600
+SET pg_refjoinsel.max_probes = 1;
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 1, found 1
+CALL trace('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_none_pkey: probed 1, found 0
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS dim_some,
+       est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS dim_none;
+ dim_some | dim_none 
+----------+----------
+     1000 |      600
+(1 row)
+
+-- 2: k(1) found, k(2) not found in dim_some: (0.4 + 0.3 * 1) / 200 -> 700
+SET pg_refjoinsel.max_probes = 2;
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 2, found 1
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS probes_2;
+ probes_2 
+----------
+      700
+(1 row)
+
+-- as many as the MCV list has, and more
+SET pg_refjoinsel.max_probes = 3;
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS probes_3;
+ probes_3 
+----------
+      700
+(1 row)
+
+SET pg_refjoinsel.max_probes = 1000;
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_some_pkey: probed 3, found 2
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS probes_1000;
+ probes_1000 
+-------------
+         700
+(1 row)
+
+RESET pg_refjoinsel.max_probes;
+--
+-- enable = off: the standard estimate and no trace, without detaching
+--
+SET pg_refjoinsel.enable = off;
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y');
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS dim_some,
+       est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS dim_none,
+       est('SELECT * FROM fact f JOIN dim_heavy d ON f.x = d.y') AS dim_heavy;
+ dim_some | dim_none | dim_heavy 
+----------+----------+-----------
+     1000 |     1000 |        33
+(1 row)
+
+RESET pg_refjoinsel.enable;
+--
+-- The hit ratio of the probes (tail = extrapolate) needs ten probed values.
+--
+-- wide.x: k(1) .. k(20) 40 rows each (frequency 0.04), k(1001) .. k(1200)
+-- once each: rest 0.2, 220 distinct values.
+--   wide_5    200 keys: k(1) .. k(5) and k(1001) .. k(1195)
+--   wide_20   200 keys: k(1) .. k(20) and k(1001) .. k(1180)
+--   wide_0    200 keys: k(1001) .. k(1200)
+--
+CREATE TABLE wide (x bytea) WITH (autovacuum_enabled = off);
+INSERT INTO wide SELECT k(v) FROM generate_series(1, 20) v, generate_series(1, 40);
+INSERT INTO wide SELECT k(1000 + g) FROM generate_series(1, 200) g;
+CREATE TABLE wide_5 (y bytea PRIMARY KEY) WITH (autovacuum_enabled = off);
+INSERT INTO wide_5 SELECT k(g) FROM generate_series(1, 5) g;
+INSERT INTO wide_5 SELECT k(1000 + g) FROM generate_series(1, 195) g;
+CREATE TABLE wide_20 (y bytea PRIMARY KEY) WITH (autovacuum_enabled = off);
+INSERT INTO wide_20 SELECT k(g) FROM generate_series(1, 20) g;
+INSERT INTO wide_20 SELECT k(1000 + g) FROM generate_series(1, 180) g;
+CREATE TABLE wide_0 (y bytea PRIMARY KEY) WITH (autovacuum_enabled = off);
+INSERT INTO wide_0 SELECT k(1000 + g) FROM generate_series(1, 200) g;
+ANALYZE wide, wide_5, wide_20, wide_0;
+SELECT n_distinct, array_length(most_common_freqs, 1) AS mcv_values,
+       most_common_freqs[1] AS first_freq, most_common_freqs[20] AS last_freq
+  FROM pg_stats WHERE schemaname = 'rjs' AND tablename = 'wide';
+ n_distinct | mcv_values | first_freq | last_freq 
+------------+------------+------------+-----------
+      -0.22 |         20 |       0.04 |      0.04
+(1 row)
+
+CALL trace('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: wide.x in index wide_5_pkey: probed 20, found 5
+CALL trace('SELECT * FROM wide f JOIN wide_20 d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: wide.x in index wide_20_pkey: probed 20, found 20
+CALL trace('SELECT * FROM wide f JOIN wide_0 d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: wide.x in index wide_0_pkey: probed 20, found 0
+-- extrapolate: match = min(containment, (found + 1) / (probed + 1))
+--   wide_5:  (0.2 + 0.2 * min(195/200, 6/21)) / 200  -> 257
+--   wide_20: (0.8 + 0.2 * min(180/200, 21/21)) / 200 -> 980
+--   wide_0:  0.2 * min(1, 1/21) = 0.0095 is below the floor
+--            min(0.04, 0.1) * 1 (the containment match): 0.04 / 200 -> 40
+SET pg_refjoinsel.tail = extrapolate;
+SELECT est('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y') AS wide_5,
+       est('SELECT * FROM wide f JOIN wide_20 d ON f.x = d.y') AS wide_20,
+       est('SELECT * FROM wide f JOIN wide_0 d ON f.x = d.y') AS wide_0;
+ wide_5 | wide_20 | wide_0 
+--------+---------+--------
+    257 |     980 |     40
+(1 row)
+
+RESET pg_refjoinsel.tail;
+-- containment, the default:
+--   wide_5:  (0.2 + 0.2 * 195/200) / 200 -> 395
+--   wide_20: (0.8 + 0.2 * 180/200) / 200 -> 980
+--   wide_0:  (0.0 + 0.2 * 1) / 200       -> 200
+SELECT est('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y') AS wide_5,
+       est('SELECT * FROM wide f JOIN wide_20 d ON f.x = d.y') AS wide_20,
+       est('SELECT * FROM wide f JOIN wide_0 d ON f.x = d.y') AS wide_0;
+ wide_5 | wide_20 | wide_0 
+--------+---------+--------
+    395 |     980 |    200
+(1 row)
+
+SELECT (SELECT count(*) FROM wide f JOIN wide_5 d ON f.x = d.y) AS wide_5,
+       (SELECT count(*) FROM wide f JOIN wide_20 d ON f.x = d.y) AS wide_20,
+       (SELECT count(*) FROM wide f JOIN wide_0 d ON f.x = d.y) AS wide_0;
+ wide_5 | wide_20 | wide_0 
+--------+---------+--------
+    395 |     980 |    200
+(1 row)
+
+-- nine probes: the ratio is not used, both modes agree
+--   wide_5: (0.2 + 0.64 * 195/211) / 200 -> 791
+SET pg_refjoinsel.max_probes = 9;
+CALL trace('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: wide.x in index wide_5_pkey: probed 9, found 5
+SELECT est('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y') AS containment_9;
+ containment_9 
+---------------
+           791
+(1 row)
+
+SET pg_refjoinsel.tail = extrapolate;
+SELECT est('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y') AS extrapolate_9;
+ extrapolate_9 
+---------------
+           791
+(1 row)
+
+-- ten probes: it is
+--   extrapolate: (0.2 + 0.6 * min(195/210, 6/11)) / 200 -> 527
+--   containment: (0.2 + 0.6 * 195/210) / 200            -> 757
+SET pg_refjoinsel.max_probes = 10;
+CALL trace('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: wide.x in index wide_5_pkey: probed 10, found 5
+SELECT est('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y') AS extrapolate_10;
+ extrapolate_10 
+----------------
+            527
+(1 row)
+
+RESET pg_refjoinsel.tail;
+SELECT est('SELECT * FROM wide f JOIN wide_5 d ON f.x = d.y') AS containment_10;
+ containment_10 
+----------------
+            757
+(1 row)
+
+RESET pg_refjoinsel.max_probes;
+--
+-- Outer joins use the same selectivity; the planner then keeps at least the
+-- rows of the preserved side.
+--   dim_none, inner 150:  LEFT from fact -> 1000, LEFT from dim -> 200,
+--                         FULL -> 1000
+--   dim_heavy, inner 852: LEFT from fact -> 1000, LEFT from dim -> 852,
+--                         FULL -> 1000
+--
+SELECT est('SELECT * FROM fact f LEFT JOIN dim_none d ON f.x = d.y') AS left_fact,
+       est('SELECT * FROM fact f RIGHT JOIN dim_none d ON f.x = d.y') AS right_dim,
+       est('SELECT * FROM dim_none d LEFT JOIN fact f ON f.x = d.y') AS left_dim,
+       est('SELECT * FROM fact f FULL JOIN dim_none d ON f.x = d.y') AS full_join;
+ left_fact | right_dim | left_dim | full_join 
+-----------+-----------+----------+-----------
+      1000 |       200 |      200 |      1000
+(1 row)
+
+SELECT est('SELECT * FROM fact f LEFT JOIN dim_heavy d ON f.x = d.y') AS left_fact,
+       est('SELECT * FROM dim_heavy d LEFT JOIN fact f ON f.x = d.y') AS left_dim,
+       est('SELECT * FROM fact f FULL JOIN dim_heavy d ON f.x = d.y') AS full_join;
+ left_fact | left_dim | full_join 
+-----------+----------+-----------
+      1000 |      852 |      1000
+(1 row)
+
+CALL trace('SELECT * FROM fact f LEFT JOIN dim_none d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_none_pkey: probed 3, found 0
+CALL trace('SELECT * FROM dim_none d LEFT JOIN fact f ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_none_pkey: probed 3, found 0
+CALL trace('SELECT * FROM fact f FULL JOIN dim_none d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_none_pkey: probed 3, found 0
+--
+-- Restrictions on either table.
+--   dim_some.n <= 100 is estimated at 102 rows: 1000 * 102 * 0.0035 = 357,
+--   multiplied as usual.
+--   fact.id <= 500, a condition on another column of the MCV side, is taken
+--   to be independent of the join column, as the planner takes it:
+--   500 * 200 * 0.0035 = 350.  It keeps all of k(1) and 100 rows of k(2):
+--   the join returns 400 rows.
+--
+SELECT est('SELECT * FROM fact f WHERE id <= 500') AS fact_part,
+       est('SELECT * FROM dim_some d WHERE n <= 100') AS dim_part;
+ fact_part | dim_part 
+-----------+----------
+       500 |      102
+(1 row)
+
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y WHERE f.id <= 500') AS fact_part,
+       est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y WHERE d.n <= 100') AS dim_part;
+ fact_part | dim_part 
+-----------+----------
+       350 |      357
+(1 row)
+
+SELECT (SELECT count(*) FROM fact f JOIN dim_some d ON f.x = d.y WHERE f.id <= 500) AS fact_part,
+       (SELECT count(*) FROM fact f JOIN dim_some d ON f.x = d.y WHERE d.n <= 100) AS dim_part;
+ fact_part | dim_part 
+-----------+----------
+       400 |      650
+(1 row)
+
+-- the same for any share of fact: 980 * 200 * 0.0035 = 686
+SELECT est('SELECT * FROM fact f WHERE id <= 980') AS fact_rows,
+       est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y WHERE f.id <= 980') AS refined,
+       (SELECT count(*) FROM fact f JOIN dim_some d ON f.x = d.y WHERE f.id <= 980) AS actual;
+ fact_rows | refined | actual 
+-----------+---------+--------
+       980 |     686 |    680
+(1 row)
+
+--
+-- NULLs on both sides.
+--   factn.x: 200 NULLs, k(1) 400 rows, k(2) 200 rows, 200 unique values
+--            nullM = 0.2, ndM = 202, rest = 0.2
+--   dimn.y:  50 NULLs and 200 unique keys with k(1) and without k(2)
+--            nullP = 0.2, ndP = 200
+--   standard: 0.8 * 0.8 / 202 * 250000                    -> 792
+--   refined:  0.8 / 200 * (0.4 + 0.2 * 199/200) * 250000  -> 599
+--
+CREATE TABLE factn (id int, x bytea) WITH (autovacuum_enabled = off);
+INSERT INTO factn SELECT g, NULL FROM generate_series(1, 200) g;
+INSERT INTO factn SELECT g, k(1) FROM generate_series(1, 400) g;
+INSERT INTO factn SELECT g, k(2) FROM generate_series(1, 200) g;
+INSERT INTO factn SELECT g, k(1000 + g) FROM generate_series(1, 200) g;
+CREATE TABLE dimn (y bytea, n int) WITH (autovacuum_enabled = off);
+CREATE UNIQUE INDEX dimn_y ON dimn (y);
+INSERT INTO dimn SELECT NULL, g FROM generate_series(1, 50) g;
+INSERT INTO dimn VALUES (k(1), 0);
+INSERT INTO dimn SELECT k(1000 + g), g FROM generate_series(1, 199) g;
+ANALYZE factn, dimn;
+SELECT tablename, null_frac, n_distinct, most_common_vals, most_common_freqs
+  FROM pg_stats
+ WHERE schemaname = 'rjs' AND tablename IN ('factn', 'dimn') AND attname IN ('x', 'y')
+ ORDER BY tablename;
+ tablename | null_frac | n_distinct |   most_common_vals    | most_common_freqs 
+-----------+-----------+------------+-----------------------+-------------------
+ dimn      |       0.2 |       -0.8 |                       | 
+ factn     |       0.2 |     -0.202 | {"\\x0001","\\x0002"} | {0.4,0.2}
+(2 rows)
+
+CALL trace('SELECT * FROM factn f JOIN dimn d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: factn.x in index dimn_y: probed 2, found 1
+SELECT est('SELECT * FROM factn f JOIN dimn d ON f.x = d.y') AS refined;
+ refined 
+---------
+     599
+(1 row)
+
+SET pg_refjoinsel.enable = off;
+SELECT est('SELECT * FROM factn f JOIN dimn d ON f.x = d.y') AS standard;
+ standard 
+----------
+      792
+(1 row)
+
+RESET pg_refjoinsel.enable;
+SELECT count(*) FROM factn f JOIN dimn d ON f.x = d.y;
+ count 
+-------
+   599
+(1 row)
+
+--
+-- The probed side was never analyzed.  With a unique index its number of
+-- distinct values is its row count, which the planner takes from its size:
+--   selectivity = (0.55 + 0.15) / rows(dim), estimate = 1000 * 0.7 = 700
+--
+CREATE TABLE dim_raw (y bytea PRIMARY KEY, n int) WITH (autovacuum_enabled = off);
+INSERT INTO dim_raw SELECT y, n FROM dim_some;
+SELECT count(*) FROM pg_stats WHERE schemaname = 'rjs' AND tablename = 'dim_raw';
+ count 
+-------
+     0
+(1 row)
+
+CALL trace('SELECT * FROM fact f JOIN dim_raw d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_raw_pkey: probed 3, found 2
+SELECT est('SELECT * FROM fact f JOIN dim_raw d ON f.x = d.y') AS dim_raw;
+ dim_raw 
+---------
+     700
+(1 row)
+
+-- With a plain index the number of distinct values is anybody's guess, and
+-- the refinement is not applied.
+CREATE TABLE dim_raw2 (y bytea, n int) WITH (autovacuum_enabled = off);
+INSERT INTO dim_raw2 SELECT y, n FROM dim_some;
+CREATE INDEX dim_raw2_y ON dim_raw2 (y);
+CALL trace('SELECT * FROM fact f JOIN dim_raw2 d ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x = dim_raw2.y: not applied (number of distinct values is unknown)
+SELECT est('SELECT * FROM fact f JOIN dim_raw2 d ON f.x = d.y') AS refined;
+ refined 
+---------
+    6350
+(1 row)
+
+SET pg_refjoinsel.enable = off;
+SELECT est('SELECT * FROM fact f JOIN dim_raw2 d ON f.x = d.y') AS standard;
+ standard 
+----------
+     6350
+(1 row)
+
+RESET pg_refjoinsel.enable;
+--
+-- A parameterized index scan.  With the join estimator alone its row
+-- estimate is the standard one, 1000 / 153 = 6.5 rows whatever the outer
+-- table is, although the join above it is refined.
+--
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_bitmapscan = off;
+SET enable_memoize = off;
+SET enable_material = off;
+SELECT explain_rows('SELECT * FROM dim_heavy d JOIN fact f ON f.x = d.y');
+                   explain_rows                    
+---------------------------------------------------
+ Nested Loop  (rows=852)
+   ->  Seq Scan on dim_heavy d  (rows=5)
+   ->  Index Scan using fact_x on fact f  (rows=7)
+         Index Cond: (x = d.y)
+(4 rows)
+
+SELECT explain_rows('SELECT * FROM dim_all d JOIN fact f ON f.x = d.y');
+                   explain_rows                    
+---------------------------------------------------
+ Nested Loop  (rows=1000)
+   ->  Seq Scan on dim_all d  (rows=200)
+   ->  Index Scan using fact_x on fact f  (rows=7)
+         Index Cond: (x = d.y)
+(4 rows)
+
+-- With the restriction estimator attached as well it gets the selectivity of
+-- the join, so that inner rows times outer rows is the join estimate:
+--   dim_heavy outer, fact inner: 1000 * 0.1704 = 170 rows per outer row
+--   dim_all outer, fact inner:   1000 * 0.005  = 5 rows per outer row
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', with_restrict => true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | t
+(1 row)
+
+SELECT explain_rows('SELECT * FROM dim_heavy d JOIN fact f ON f.x = d.y');
+                    explain_rows                     
+-----------------------------------------------------
+ Nested Loop  (rows=852)
+   ->  Seq Scan on dim_heavy d  (rows=5)
+   ->  Index Scan using fact_x on fact f  (rows=170)
+         Index Cond: (x = d.y)
+(4 rows)
+
+SELECT explain_rows('SELECT * FROM dim_all d JOIN fact f ON f.x = d.y');
+                   explain_rows                    
+---------------------------------------------------
+ Nested Loop  (rows=1000)
+   ->  Seq Scan on dim_all d  (rows=200)
+   ->  Index Scan using fact_x on fact f  (rows=5)
+         Index Cond: (x = d.y)
+(4 rows)
+
+SET pg_refjoinsel.enable = off;
+SELECT explain_rows('SELECT * FROM dim_heavy d JOIN fact f ON f.x = d.y');
+                   explain_rows                    
+---------------------------------------------------
+ Nested Loop  (rows=33)
+   ->  Seq Scan on dim_heavy d  (rows=5)
+   ->  Index Scan using fact_x on fact f  (rows=7)
+         Index Cond: (x = d.y)
+(4 rows)
+
+SELECT explain_rows('SELECT * FROM dim_all d JOIN fact f ON f.x = d.y');
+                   explain_rows                    
+---------------------------------------------------
+ Nested Loop  (rows=1000)
+   ->  Seq Scan on dim_all d  (rows=200)
+   ->  Index Scan using fact_x on fact f  (rows=7)
+         Index Cond: (x = d.y)
+(4 rows)
+
+RESET pg_refjoinsel.enable;
+-- with the probed table inside: 200 * 0.00075 = 0.15 rows per row of fact
+DROP INDEX fact_x;
+SELECT explain_rows('SELECT * FROM dim_none d JOIN fact f ON f.x = d.y');
+                         explain_rows                         
+--------------------------------------------------------------
+ Nested Loop  (rows=150)
+   ->  Seq Scan on fact f  (rows=1000)
+   ->  Index Scan using dim_none_pkey on dim_none d  (rows=1)
+         Index Cond: (y = f.x)
+(4 rows)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET enable_bitmapscan;
+RESET enable_memoize;
+RESET enable_material;
+-- one trace line also when the pair is first met as a scan condition
+CALL trace('SELECT * FROM dim_none d JOIN fact f ON f.x = d.y');
+NOTICE:  pg_refjoinsel: fact.x in index dim_none_pkey: probed 3, found 0
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+SELECT pg_refjoinsel_attach('=(bytea,bytea)');
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT * FROM pg_refjoinsel_operators ORDER BY operator::text COLLATE "C";
+    operator    | join_estimator | restrict_estimator 
+----------------+----------------+--------------------
+ =(bytea,bytea) | t              | f
+(1 row)
+
+--
+-- The refinement changes the plan.
+--
+-- big_fact.x: k(1) 8000 rows, k(2) 6000, k(3) 3000, and 3000 unique values,
+-- so frequencies 0.4, 0.3, 0.15 again, with 3003 distinct values.
+--
+CREATE TABLE big_fact (id int, x bytea) WITH (autovacuum_enabled = off);
+INSERT INTO big_fact SELECT g, k(1) FROM generate_series(1, 8000) g;
+INSERT INTO big_fact SELECT g, k(2) FROM generate_series(8001, 14000) g;
+INSERT INTO big_fact SELECT g, k(3) FROM generate_series(14001, 17000) g;
+INSERT INTO big_fact SELECT g, k(g - 16000) FROM generate_series(17001, 20000) g;
+CREATE INDEX big_fact_x ON big_fact (x);
+CREATE TABLE detail (id int PRIMARY KEY, payload text) WITH (autovacuum_enabled = off);
+INSERT INTO detail SELECT g, 'payload ' || g FROM generate_series(1, 20000) g;
+ANALYZE big_fact, detail;
+SET max_parallel_workers_per_gather = 0;
+-- Overestimated by the standard formula: dim_none has none of the heavy
+-- values, so few rows are left to look up in "detail".
+--   standard: 20000 * 200 / 3003 = 1332 rows: hash join, seq scan of detail
+--   refined:  0.15 * (200/3000) / 200 * 4000000 = 200 rows: nested loop with
+--             an index scan of detail
+SET pg_refjoinsel.enable = off;
+SELECT explain_rows('SELECT * FROM big_fact f JOIN dim_none d ON f.x = d.y JOIN detail t ON t.id = f.id');
+                        explain_rows                        
+------------------------------------------------------------
+ Hash Join  (rows=1332)
+   Hash Cond: (t.id = f.id)
+   ->  Seq Scan on detail t  (rows=20000)
+   ->  Hash  (rows=1332)
+         ->  Hash Join  (rows=1332)
+               Hash Cond: (f.x = d.y)
+               ->  Seq Scan on big_fact f  (rows=20000)
+               ->  Hash  (rows=200)
+                     ->  Seq Scan on dim_none d  (rows=200)
+(9 rows)
+
+SET pg_refjoinsel.enable = on;
+SELECT explain_rows('SELECT * FROM big_fact f JOIN dim_none d ON f.x = d.y JOIN detail t ON t.id = f.id');
+                       explain_rows                       
+----------------------------------------------------------
+ Nested Loop  (rows=200)
+   ->  Hash Join  (rows=200)
+         Hash Cond: (f.x = d.y)
+         ->  Seq Scan on big_fact f  (rows=20000)
+         ->  Hash  (rows=200)
+               ->  Seq Scan on dim_none d  (rows=200)
+   ->  Index Scan using detail_pkey on detail t  (rows=1)
+         Index Cond: (id = f.id)
+(8 rows)
+
+SELECT count(*) FROM big_fact f JOIN dim_none d ON f.x = d.y JOIN detail t ON t.id = f.id;
+ count 
+-------
+   200
+(1 row)
+
+-- Underestimated by the standard formula: the five keys of dim_heavy include
+-- the three heaviest values.
+--   standard: 20000 * 5 / 3003 = 33 rows, 7 per key: nested loop with index
+--   refined:  (0.85 + 0.15 * 2/3000) / 5 * 100000 = 17002 rows
+-- With the join estimator alone the row estimate of the join is right, but
+-- the nested loop is still costed as if every key had 7 rows, and wins.
+SET pg_refjoinsel.enable = off;
+SELECT explain_rows('SELECT * FROM big_fact f JOIN dim_heavy d ON f.x = d.y');
+                       explain_rows                        
+-----------------------------------------------------------
+ Nested Loop  (rows=33)
+   ->  Seq Scan on dim_heavy d  (rows=5)
+   ->  Index Scan using big_fact_x on big_fact f  (rows=7)
+         Index Cond: (x = d.y)
+(4 rows)
+
+SET pg_refjoinsel.enable = on;
+SELECT explain_rows('SELECT * FROM big_fact f JOIN dim_heavy d ON f.x = d.y');
+                       explain_rows                        
+-----------------------------------------------------------
+ Nested Loop  (rows=17002)
+   ->  Seq Scan on dim_heavy d  (rows=5)
+   ->  Index Scan using big_fact_x on big_fact f  (rows=7)
+         Index Cond: (x = d.y)
+(4 rows)
+
+-- with the restriction estimator: 3400 rows per key, one seq scan instead
+SELECT pg_refjoinsel_attach('=(bytea,bytea)', true);
+ pg_refjoinsel_attach 
+----------------------
+ 
+(1 row)
+
+SELECT explain_rows('SELECT * FROM big_fact f JOIN dim_heavy d ON f.x = d.y');
+                 explain_rows                  
+-----------------------------------------------
+ Hash Join  (rows=17002)
+   Hash Cond: (f.x = d.y)
+   ->  Seq Scan on big_fact f  (rows=20000)
+   ->  Hash  (rows=5)
+         ->  Seq Scan on dim_heavy d  (rows=5)
+(5 rows)
+
+SELECT count(*) FROM big_fact f JOIN dim_heavy d ON f.x = d.y;
+ count 
+-------
+ 17000
+(1 row)
+
+RESET pg_refjoinsel.enable;
+RESET max_parallel_workers_per_gather;
+--
+-- Parameters are read at every planning: a change shows in the next statement
+--
+SELECT est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS probes_32;
+ probes_32 
+-----------
+       150
+(1 row)
+
+SET pg_refjoinsel.max_probes = 1;
+SELECT est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS probes_1;
+ probes_1 
+----------
+      600
+(1 row)
+
+BEGIN;
+SET LOCAL pg_refjoinsel.max_probes = 0;
+SELECT est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS probes_0;
+ probes_0 
+----------
+     1000
+(1 row)
+
+ROLLBACK;
+SELECT est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS probes_1;
+ probes_1 
+----------
+      600
+(1 row)
+
+RESET pg_refjoinsel.max_probes;
+-- the trace is off by default: est() above printed nothing
+SHOW pg_refjoinsel.trace;
+ pg_refjoinsel.trace 
+---------------------
+ off
+(1 row)
+
+--
+-- Detached again: standard estimates, no trace
+--
+SELECT pg_refjoinsel_detach('=(bytea,bytea)');
+ pg_refjoinsel_detach 
+----------------------
+ 
+(1 row)
+
+CALL trace('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y');
+SELECT est('SELECT * FROM fact f JOIN dim_some d ON f.x = d.y') AS dim_some,
+       est('SELECT * FROM fact f JOIN dim_none d ON f.x = d.y') AS dim_none,
+       est('SELECT * FROM fact f JOIN dim_heavy d ON f.x = d.y') AS dim_heavy;
+ dim_some | dim_none | dim_heavy 
+----------+----------+-----------
+     1000 |     1000 |        33
+(1 row)
+
+-- Leave nothing behind
+SET client_min_messages = warning;
+DROP SCHEMA rjs CASCADE;
+RESET client_min_messages;
+DROP EXTENSION pg_refjoinsel;
+SELECT count(*) AS operators_left_attached
+  FROM pg_operator
+ WHERE oprrest >= 16384 OR oprjoin >= 16384;
+ operators_left_attached 
+-------------------------
+                       0
+(1 row)
+
