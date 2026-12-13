@@ -1970,30 +1970,37 @@ rjs_scan_build(PlannerInfo *root, RelOptInfo *relP, RjsScanSet *set,
 		if (pass && !hasnull)
 		{
 			/*
-			 * Decompress inline values (short headers are fine for hashing and
-			 * comparing); the copy is made only for a new entry.
+			 * Plain or short-header inline values are hashed and compared
+			 * as they are; the copy is made only for a new entry.
 			 */
 			for (int i = 0; i < set->k; i++)
 			{
 				if (set->typlen[i] != -1)
 					continue;
-				if (VARATT_IS_EXTERNAL(DatumGetPointer(values[i])))
+				if (VARATT_IS_EXTERNAL(DatumGetPointer(values[i])) ||
+					VARATT_IS_COMPRESSED(DatumGetPointer(values[i])))
 				{
-					/* Keys that big are not worth fetching while planning */
-					*reason = "the table read instead of an index has keys stored out of line";
+					/*
+					 * Keys stored out of line or compressed are big: not
+					 * worth fetching or decompressing while planning.
+					 */
+					*reason = "the table read instead of an index has keys stored out of line or compressed";
 					ok = false;
 					break;
 				}
-				values[i] = PointerGetDatum(PG_DETOAST_DATUM_PACKED(values[i]));
 			}
 		}
 
-		MemoryContextSwitchTo(setcxt);
 		if (!ok || !pass || hasnull)
+		{
+			MemoryContextSwitchTo(setcxt);
 			continue;
+		}
 
+		/* Whatever the hash and equality functions allocate goes with the row */
 		h = rjs_scan_hash(set, set->hashP, values);
 		e = rjs_scan_find_p(set, h, values);
+		MemoryContextSwitchTo(setcxt);
 		if (e == NULL)
 		{
 			if (set->nentries >= RJS_SCAN_MAX_ENTRIES)
@@ -2161,7 +2168,8 @@ rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 	rowsP = relP->tuples;
 	if (set.applied != NIL)
 		rowsP *= clauselist_selectivity(root, set.applied, 0, JOIN_INNER, NULL);
-	rowsP = Max(rowsP, 1.0);
+	/* Rounded as the planner rounds rel->rows, which it multiplies with */
+	rowsP = clamp_row_est(rowsP);
 
 	*selec = (matched + Max(ftail, 0.0) * tailrows) / rowsP;
 	if (divisor > 0.0)
@@ -3350,6 +3358,7 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 		MCVItem    *item = &mcv->items[it];
 		bool		pass = true;
 		bool		group_fail = false;
+		bool		nongroup_fail = false;
 		bool		merged = false;
 
 		/*
@@ -3370,21 +3379,22 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 								 item->isnull[itest->dim]))
 			{
 				pass = false;
-				group_fail |= !itest->nongroup;
+				if (itest->nongroup)
+					nongroup_fail = true;
+				else
+					group_fail = true;
 			}
 		}
-		if (!pass && !group_fail)
+		/* For the scan's tail: the items under the non-group tests alone */
+		if (!nongroup_fail)
 		{
-			/* Fails only conditions on other columns */
-			mass_excluded += item->frequency;
-			continue;
+			mass_ng += item->frequency;
+			n_ng++;
 		}
-		mass_ng += item->frequency;
-		n_ng++;
 		if (!pass)
 		{
 			mass_excluded += item->frequency;
-			if (nout < limit)
+			if (group_fail && nout < limit)
 				nexcluded++;
 			continue;
 		}

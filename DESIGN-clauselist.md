@@ -283,8 +283,8 @@ inserted earlier in the transaction. Simple conditions of the query on
 single columns of P (the same forms as the tests on M, and only on columns
 the user may read in full) are applied to the rows; other conditions are
 taken to be independent, as the planner takes them. Every row is processed
-in a memory context reset after it. A key stored out of line (external
-TOAST) makes the pass give up, as does a set of more than 100000 distinct
+in a memory context reset after it. A key stored out of line or compressed
+makes the pass give up, as does a set of more than 100000 distinct
 combinations.
 
 **Matching.** P's combinations go into a hash table with their row counts,
@@ -294,7 +294,8 @@ as a hash join compares. Entries are deduplicated by their bytes, so values
 equal under the operator but stored differently (numeric 1.0 and 1.00,
 float -0 and 0) may be separate entries: a lookup adds up every entry of the
 chain that the operator calls equal. All MCV values (or extended MCV items)
-that pass M's conditions are looked up; `max_probes` does not apply, and
+that pass M's conditions are looked up; `max_probes` does not limit them
+(but `max_probes = 0` still turns the whole refinement off), and
 extended MCV items are not merged (their frequencies add up in the lookups).
 
 **Formula.** Per row of M, the number of join rows is
@@ -325,7 +326,11 @@ selectivity = J / (relP->tuples * selectivity of P's conditions applied in the p
               / (selectivity of M's conditions on the join columns)
 ```
 
-and the join size comes out right whatever the planner thinks of P. There is
+and the join size comes out right whatever the planner thinks of P (the
+estimate of P's rows is rounded as the planner rounds `rel->rows`). The
+selectivity cannot exceed 1, so if the planner believes P to be far smaller
+than the rows that match (a table analyzed while empty and filled since),
+the join is still underestimated, though much less than by the core. There is
 no floor: P's values are known, so a value outside the list is estimated by
 the tail term, not by a guess. P with no qualifying rows is left to the
 core: it may be filled before execution. The skew rule of the multi-column
