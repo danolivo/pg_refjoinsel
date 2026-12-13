@@ -128,7 +128,9 @@ Requirements:
    for exactly that set of columns if available, otherwise the product of
    the per-column `get_variable_numdistinct()` values, clamped to
    `rel->tuples`. A default per-column estimate means the path does not
-   apply.
+   apply. The product overestimates the number of combinations of
+   correlated columns, and the containment tail then underestimates. So
+   create the statistics of M as `(mcv, ndistinct)`.
 
 **Tests on M.** For each restriction clause of M that `rjs_make_value_test`
 accepts for some column `c` of the statistics object (group column or not),
@@ -170,7 +172,7 @@ selec   = rjs_compute_selectivity(probe, minfreq, ndM', avail,
                                   divisor = (tests ? same_sel : 1))
 ```
 
-`minfreq` is the frequency of the last item examined. The tail rules
+`minfreq` is the frequency of the rarest item of the list, as in `main`. The tail rules
 (containment, or extrapolation when `pg_refjoinsel.tail = extrapolate`) and
 the floor are the same as in `main`.
 
@@ -199,12 +201,16 @@ The existing GUCs (`enable`, `max_probes`, `max_prefix_values`, `tail`,
 `trace`) keep their meaning. `trace` also reports groups:
 
 ```
-pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, index p_xy: probed N, found F
+pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, index p_xy: probed N, found F, ndistinct NDM / NDP
 pg_refjoinsel: group m(a, b) = p(x, y): multicolumn not applied (<reason>)
 ```
 
 The relation names are those of the tables. A column list is in the order
-of the sorted group clauses.
+of the sorted group clauses. `NDM` is the number of distinct values of M
+after the scaling for conditions on non-group columns. The second line is
+not printed for single-clause groups, or when no MCV statistics covers the
+columns, which is the usual case. At `client_min_messages = debug1`, a DEBUG
+line shows every input of the formula.
 
 ## 7. Decisions taken without the author (to revisit)
 
