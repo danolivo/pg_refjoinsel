@@ -60,11 +60,17 @@ these holds:
   being computed (`rjs_divisor_depth > 0`);
 * `use_extended_stats` is false (internal calls from `statext` /
   `dependencies` on single-relation subsets);
-* `sjinfo` says SEMI or ANTI;
+* `sjinfo` says SEMI or ANTI. The decision follows `sjinfo->jointype`,
+  as in `eqjoinsel()`, and not the `jointype` argument:
+  `compute_semi_anti_join_factors()` asks with `JOIN_SEMI` and the sjinfo
+  of an inner join, and must get the inner-join answer;
+* `varRelid == 0` and `sjinfo == NULL`, which the original treats as
+  restriction semantics;
 * the list has no candidate clause. This check is the fast path and must
   stay cheap.
 
-**Candidate clause.** A `RestrictInfo`, not pseudoconstant, whose clause is
+**Candidate clause.** A `RestrictInfo`, not pseudoconstant, not marked
+redundant (`norm_selec > 1`), with `mergeopfamilies != NIL`, whose clause is
 a binary `OpExpr` with plain Vars on both sides (`rjs_plain_var`, which
 allows a binary-compatible `RelabelType`), from two different base relations
 of this query level. The operator must have a btree equality strategy in
@@ -99,9 +105,11 @@ its selectivity is 1.0 and the original is not called.
 
 ## 4. Multi-column path
 
-Group G: clauses `M.a_i op_i P.b_i`, i = 1..k. Which relation is M and
-which is P is decided per orientation; both orientations are tried, M = r1
-first, and the first that applies wins.
+Group G: clauses `M.a_i op_i P.b_i`, i = 1..k. Both orientations are
+tried. If both apply, the one whose MCV list covers more of its relation
+(the sum of the item frequencies) wins; on a tie, M is the table with the
+lower OID. So the result does not depend on the order of the relations in
+the query.
 
 Requirements:
 
@@ -121,11 +129,14 @@ Requirements:
    (`rjs_const_scankey`). For each `b_i` the operator in "P.b_i op value"
    form (the commutator if needed) is in the column's opfamily with the
    equality strategy, and the collation matches. The prefix columns are not
-   enumerated. Preference: the fewest constant-bound columns, then the
-   lowest index OID.
+   enumerated. Preference, as in `main`: the most constant-bound columns,
+   then the lowest index OID.
 6. `nd_M` and `nd_P`, the joint numbers of distinct values of `a_*` and
-   `b_*` over the whole table, are known: from the ndistinct statistics
-   for exactly that set of columns if available, otherwise the product of
+   `b_*` over the whole table, are known. They come from, in this order:
+   `rel->tuples` if a unique, non-partial index has all its key columns
+   among those columns; the item of ndistinct statistics whose attribute
+   set equals those columns, if any (it wins over per-column defaults);
+   otherwise the product of
    the per-column `get_variable_numdistinct()` values, clamped to
    `rel->tuples`. A default per-column estimate means the path does not
    apply. The product overestimates the number of combinations of
@@ -134,8 +145,11 @@ Requirements:
 
 **Tests on M.** For each restriction clause of M that `rjs_make_value_test`
 accepts for some column `c` of the statistics object (group column or not),
-the test is applied to dimension `c` of each MCV item. `same_sel` is the
-product of the selectivities of those clauses. When `k = 1`, the path
+the test is applied to dimension `c` of each MCV item. `same_sel` is
+`clauselist_selectivity()` over the clauses used as tests, and
+`nongroup_sel` the same over those on non-group columns. That is how the
+planner computes M's own rows, with extended statistics and range pairs, so
+the divisor cancels what it applies to M. When `k = 1`, the path
 requires at least one test on a non-group column. Otherwise the per-column
 path, with its own per-column MCV list, is better.
 
@@ -143,15 +157,21 @@ path, with its own per-column MCV list, is better.
 first. Items are taken in order. Up to `RJS_FILTER_FACTOR * max_probes`
 items are examined, and up to `max_probes` items are probed.
 
-* An item that fails a test is excluded: `nexcluded++`,
-  `mass_excluded += freq`.
-* An item with NULL in some group column cannot match. It is excluded the
-  same way.
+* An item with NULL in some group column cannot match: `nexcluded++`. Its
+  mass is already outside `avail` through `nullM`, so it is not added to
+  `mass_excluded`. This is checked before the tests.
+* An item that fails a test: `mass_excluded += freq`. `nexcluded++` only if
+  a test on a group column failed, because values excluded by non-group
+  tests are accounted for by scaling `ndM`.
+* An item that passes adds its frequency to `mass_passing`.
 * Otherwise the item is probed: its group-column values are projected onto
   P's index scan keys. Items that project to the same tuple of group
   values (the object has more columns than the group) are probed once.
   Their frequencies are summed, and their count goes into
-  `nprobed`/`nfound` as one value.
+  `nprobed`/`nfound` as one value. Equality is binary (`datumIsEqual`).
+  Once `max_probes` values are chosen, the rest of the window is still
+  scanned, but only to merge items into the chosen values and to count
+  excluded mass. `nexcluded` counts only up to that point.
 
 Probing uses `SnapshotNonVacuumable` with the same visited-pages limit as
 `main`. All group columns are bound in one descent, along with the
@@ -164,6 +184,7 @@ with joint quantities:
 nullM   = 1 - prod(1 - nullfrac(a_i))
 nullP   = 1 - prod(1 - nullfrac(b_i))
 avail   = 1 - nullM;  if tests exist: avail = min(same_sel, max(avail - mass_excluded, 0))
+avail   = max(avail, mass_passing)
 ndM'    = nd_M, scaled by rjs_subset_ndistinct(nd_M, tuplesM, nongroup_sel)
           if tests on non-group columns exist (nongroup_sel = their selectivity)
 ndP_c   = rjs_subset_ndistinct(nd_P, tuplesP, const_sel)
@@ -190,12 +211,36 @@ For a parameterized path on R with the outer side O, the rows per probe are
 and the index clauses only, which can be a subset of the group. It then gets
 the estimate of that subset, which is what it asks for.
 
+Known limits of the consistency:
+
+* **Parameterized mode.** The original list (join clauses plus R's
+  restrictions) spans several relations, so the original never applies
+  extended statistics to R's restrictions there. Once the detour consumes
+  the join clauses, the remainder is R's restrictions alone, and extended
+  statistics apply, as they do for `rel->rows`. This makes the rows per
+  probe consistent with `rel->rows`, but a declined group keeps the core
+  behaviour. When evaluating, count it as a separate effect.
+* **Foreign keys.** `calc_joinrel_size_estimate()` removes clauses matched
+  to a foreign key before `clauselist_selectivity()`, so with declared FKs
+  the join size is the FK estimate, while parameterized paths still go
+  through the detour.
+* `approx_tuple_count()` (hash and merge join costing) and `orclauses.c`
+  call `clause_selectivity()` per clause and never reach the detour.
+* A group with a column outside every MCV statistics object goes to the
+  per-column path as a whole. There is no multi-column estimate for the
+  covered part.
+
 ## 6. GUCs
 
 | GUC | default | meaning |
 |---|---|---|
 | `pg_refjoinsel.clauselist` | on | use the detour (no effect if the patch failed) |
 | `pg_refjoinsel.multicolumn` | on | try the multi-column path |
+
+`pg_refjoinsel_detour_status()` (SQL, after `CREATE EXTENSION`) returns
+`installed`, `failure`, and this backend's counters `calls` (detour
+entered), `lists` (lists where something was estimated), `groups`
+(multi-column) and `pairs` (per-column).
 
 The existing GUCs (`enable`, `max_probes`, `max_prefix_values`, `tail`,
 `trace`) keep their meaning. `trace` also reports groups:
@@ -223,6 +268,8 @@ line shows every input of the formula.
   regression tests run with `pg_refjoinsel.clauselist = off`. New tests
   cover the detour.
 * Semi and anti joins are left to the core, as in `main`.
+* Both orientations are probed when both apply, which doubles the lookups
+  in that case.
 * The multi-column path does not enumerate prefix columns. Composite
   references are covered when both of their columns are in the join, and,
   through tests on non-group columns of the statistics object, when the type
