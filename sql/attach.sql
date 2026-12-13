@@ -15,6 +15,8 @@
 --   k(n)                 two-byte bytea key number n
 -- Messages are shown in terse form (no CONTEXT lines).
 \set ECHO none
+-- these tests cover the operator estimators; the detour has tests of its own
+SET pg_refjoinsel.clauselist = off;
 SET client_min_messages = warning;
 DO $$
 DECLARE
@@ -527,6 +529,7 @@ DROP ROLE regress_rjs_user;
 -- which happens in the middle of planning
 SELECT pg_refjoinsel_attach('=(bytea,bytea)');
 \c -
+SET pg_refjoinsel.clauselist = off;
 SET search_path = rjs, public;
 SET pg_refjoinsel.tail = 'sometimes';
 SET pg_refjoinsel.max_probes = 2;
@@ -539,6 +542,7 @@ SHOW pg_refjoinsel.max_probes;
 SHOW pg_refjoinsel.max_prefix_values;
 SHOW pg_refjoinsel.no_such_parameter;
 \c -
+SET pg_refjoinsel.clauselist = off;
 SET search_path = rjs, public;
 LOAD 'pg_refjoinsel';
 SHOW pg_refjoinsel.max_probes;

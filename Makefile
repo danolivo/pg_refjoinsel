@@ -3,7 +3,8 @@
 MODULE_big = pg_refjoinsel
 OBJS = \
 	$(WIN32RES) \
-	pg_refjoinsel.o
+	pg_refjoinsel.o \
+	rjs_detour.o
 PGFILEDESC = "pg_refjoinsel - join selectivity refined by index probes"
 
 EXTENSION = pg_refjoinsel

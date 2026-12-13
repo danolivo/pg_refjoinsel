@@ -41,6 +41,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_statistic.h"
+#include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
@@ -54,6 +55,7 @@
 #include "optimizer/plancat.h"
 #include "optimizer/paths.h"
 #include "parser/parsetree.h"
+#include "statistics/statistics.h"
 #include "storage/bufmgr.h"
 #include "utils/array.h"
 #include "utils/datum.h"
@@ -66,6 +68,9 @@
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
+
+#include "rjs_detour.h"
 
 #if PG_VERSION_NUM < 180000
 #error "pg_refjoinsel requires PostgreSQL 18 or later"
@@ -128,6 +133,14 @@ static int	rjs_max_probes = 32;
 static int	rjs_max_prefix_values = 4;
 static int	rjs_tail = RJS_TAIL_CONTAINMENT;
 static bool rjs_trace = false;
+static bool rjs_clauselist = true;
+static bool rjs_multicolumn = true;
+
+/* The detour of clauselist_selectivity_ext() is in place */
+static bool rjs_detour_active = false;
+
+/* Nonzero while the detour itself works: nested calls pass straight on */
+static int	rjs_detour_depth = 0;
 
 /*
  * Cache of probe results.
@@ -166,9 +179,37 @@ typedef struct RjsCache
 {
 	dlist_node	node;
 	PlannerGlobal *glob;
-	HTAB	   *htab;
+	HTAB	   *htab;			/* RjsKey -> RjsEntry */
+	HTAB	   *grouptab;		/* RjsGroupKey -> RjsGroupEntry */
 	MemoryContextCallback callback;
 } RjsCache;
+
+/*
+ * Cache entry of a group of join clauses between two relations, estimated
+ * together (see rjs_group_selectivity).  The clauses are in a canonical
+ * order: relation 1 is the one with the lower varno, and the pairs of
+ * columns are sorted.
+ */
+#define RJS_MAX_GROUP 8
+
+typedef struct RjsGroupKey
+{
+	PlannerInfo *root;
+	Index		varno1;
+	Index		varno2;
+	int			nclauses;
+	AttrNumber	attno1[RJS_MAX_GROUP];
+	AttrNumber	attno2[RJS_MAX_GROUP];
+	Oid			opno[RJS_MAX_GROUP];	/* column 1 on the left */
+	Oid			collation[RJS_MAX_GROUP];
+} RjsGroupKey;
+
+typedef struct RjsGroupEntry
+{
+	RjsGroupKey key;			/* hash key, must be first */
+	bool		applied;
+	Selectivity selec;
+} RjsGroupEntry;
 
 static dlist_head rjs_caches = DLIST_STATIC_INIT(rjs_caches);
 
@@ -229,7 +270,8 @@ typedef struct RjsValueTest
 /*
  * How to look a value up in an index of the probed relation.
  *
- * The last scan key takes the value.  The keys before it bind the leading
+ * A probed value has 'nvals' components; component d goes into scan key
+ * valkey[d].  For a single column that is the last scan key.  The keys before it bind the leading
  * index columns: either to a constant of the query, or, for "enumerated"
  * columns, to each of a few values in turn.
  *
@@ -244,6 +286,8 @@ typedef struct RjsIndexPlan
 	IndexOptInfo *index;
 	int			nkeys;
 	ScanKeyData skeys[INDEX_MAX_KEYS];
+	int			nvals;			/* number of keys that take a probed value */
+	int			valkey[INDEX_MAX_KEYS]; /* their scan key numbers */
 	int			nenum;			/* number of enumerated leading columns */
 	int			enumkey[INDEX_MAX_KEYS];	/* their scan key numbers */
 	int			enumnvalues[INDEX_MAX_KEYS];
@@ -302,6 +346,12 @@ rjs_get_cache(PlannerInfo *root)
 	ctl.hcxt = cxt;
 	cache->htab = hash_create("pg_refjoinsel cache", 16, &ctl,
 							  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	ctl.keysize = sizeof(RjsGroupKey);
+	ctl.entrysize = sizeof(RjsGroupEntry);
+	ctl.hcxt = cxt;
+	cache->grouptab = hash_create("pg_refjoinsel group cache", 16, &ctl,
+								  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
 	cache->callback.func = rjs_cache_reset_callback;
 	cache->callback.arg = cache;
@@ -968,6 +1018,8 @@ rjs_choose_index(PlannerInfo *root, RelOptInfo *rel, Node *node,
 		plan->index = cand.index;
 		plan->nkeys = cand.nkeys;
 		memcpy(plan->skeys, cand.skeys, sizeof(ScanKeyData) * cand.nkeys);
+		plan->nvals = 1;
+		plan->valkey[0] = pos;
 		plan->nenum = cand.nenum;
 		plan->ncombos = cand.ncombos;
 		plan->const_sel = cand.const_sel;
@@ -986,11 +1038,13 @@ rjs_choose_index(PlannerInfo *root, RelOptInfo *rel, Node *node,
 }
 
 /*
- * Look up the most frequent values of one column in an index of the other
+ * Look up the most frequent values of one side in an index of the other
  * relation.
  *
- * 'values' and 'freqs' are the MCV list, most frequent first.  A value is
- * found if the index has a visible entry for it under any combination of
+ * 'freqs' are the frequencies of 'nvalues' values, most frequent first.
+ * Value i has plan->nvals components, values[i * nvals .. i * nvals + nvals
+ * - 1], one per value scan key (several for a multi-column join).  A value
+ * is found if the index has a visible entry for it under any combination of
  * the enumerated leading columns.
  *
  * Visibility is checked like get_actual_variable_endpoint() does it: with
@@ -1041,7 +1095,9 @@ rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
 		bool		found = false;
 		int			combo;
 
-		plan->skeys[plan->nkeys - 1].sk_argument = values[i];
+		for (int d = 0; d < plan->nvals; d++)
+			plan->skeys[plan->valkey[d]].sk_argument =
+				values[i * plan->nvals + d];
 
 		for (combo = 0; combo < plan->ncombos && !found && !giveup; combo++)
 		{
@@ -1876,6 +1932,917 @@ rjs_crosses_semijoin(PlannerInfo *root, Node *left, Node *right)
 }
 
 /*
+ * ---------------------------------------------------------------------------
+ * Estimation of whole clause lists through the detour of
+ * clauselist_selectivity_ext().  See DESIGN-clauselist.md.
+ * ---------------------------------------------------------------------------
+ */
+
+/* A join clause of the list that we may estimate */
+typedef struct RjsCand
+{
+	int			listidx;		/* position in the clause list */
+	Node	   *node1;			/* argument of the relation with lower varno */
+	Node	   *node2;
+	Var		   *var1;
+	Var		   *var2;
+	Oid			opno;			/* "node1 opno node2" */
+	Oid			collation;
+	bool		consumed;		/* estimated here, not by the original */
+} RjsCand;
+
+/* A condition of the MCV side, applied to one dimension of the MCV items */
+typedef struct RjsItemTest
+{
+	int			dim;			/* dimension of the statistics object */
+	bool		nongroup;		/* the column is not one of the join */
+	RjsValueTest *test;
+} RjsItemTest;
+
+/*
+ * Is 'clause' a join clause of the form "a.x op b.y" that the detour may
+ * estimate?  If so, fill 'cand' (in canonical order: the relation with the
+ * lower varno first).
+ */
+static bool
+rjs_candidate(PlannerInfo *root, Node *clause, int varRelid, RjsCand *cand)
+{
+	RestrictInfo *rinfo;
+	OpExpr	   *op;
+	Node	   *left;
+	Node	   *right;
+	Var		   *lvar;
+	Var		   *rvar;
+	Oid			opno;
+
+	if (!IsA(clause, RestrictInfo))
+		return false;
+	rinfo = (RestrictInfo *) clause;
+	if (rinfo->pseudoconstant ||
+		bms_num_members(rinfo->clause_relids) != 2 ||
+		rinfo->mergeopfamilies == NIL ||
+		!IsA(rinfo->clause, OpExpr))
+		return false;
+	op = (OpExpr *) rinfo->clause;
+	if (list_length(op->args) != 2)
+		return false;
+
+	left = (Node *) linitial(op->args);
+	right = (Node *) lsecond(op->args);
+	lvar = rjs_plain_var(root, left);
+	rvar = rjs_plain_var(root, right);
+	if (lvar == NULL || rvar == NULL || lvar->varno == rvar->varno ||
+		lvar->varnullingrels != NULL || rvar->varnullingrels != NULL)
+		return false;
+
+	/* For a parameterized scan, one side must be the scanned relation */
+	if (varRelid != 0 &&
+		((int) lvar->varno == varRelid) == ((int) rvar->varno == varRelid))
+		return false;
+
+	if (rjs_crosses_semijoin(root, left, right))
+		return false;
+
+	opno = op->opno;
+	if (lvar->varno > rvar->varno)
+	{
+		opno = get_commutator(opno);
+		if (!OidIsValid(opno))
+			return false;
+		cand->node1 = right;
+		cand->var1 = rvar;
+		cand->node2 = left;
+		cand->var2 = lvar;
+	}
+	else
+	{
+		cand->node1 = left;
+		cand->var1 = lvar;
+		cand->node2 = right;
+		cand->var2 = rvar;
+	}
+	cand->opno = opno;
+	cand->collation = op->inputcollid;
+	cand->consumed = false;
+	return true;
+}
+
+/* Order candidates by pair of relations, then by pair of columns */
+static int
+rjs_cand_cmp(const void *a, const void *b)
+{
+	const RjsCand *ca = (const RjsCand *) a;
+	const RjsCand *cb = (const RjsCand *) b;
+
+	if (ca->var1->varno != cb->var1->varno)
+		return ca->var1->varno < cb->var1->varno ? -1 : 1;
+	if (ca->var2->varno != cb->var2->varno)
+		return ca->var2->varno < cb->var2->varno ? -1 : 1;
+	if (ca->var1->varattno != cb->var1->varattno)
+		return ca->var1->varattno < cb->var1->varattno ? -1 : 1;
+	if (ca->var2->varattno != cb->var2->varattno)
+		return ca->var2->varattno < cb->var2->varattno ? -1 : 1;
+	return ca->listidx - cb->listidx;
+}
+
+/* Name of a statistics object, for the trace */
+static char *
+rjs_stat_name(Oid statOid)
+{
+	HeapTuple	tup = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(statOid));
+	char	   *name;
+
+	if (!HeapTupleIsValid(tup))
+		return pstrdup("?");
+	name = pstrdup(NameStr(((Form_pg_statistic_ext) GETSTRUCT(tup))->stxname));
+	ReleaseSysCache(tup);
+	return name;
+}
+
+/* "rel(col1, col2, ...)" for the trace */
+static char *
+rjs_columns_desc(PlannerInfo *root, Var **vars, int k)
+{
+	StringInfoData buf;
+	Oid			relid = planner_rt_fetch(vars[0]->varno, root)->relid;
+
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "%s(", get_rel_name(relid));
+	for (int i = 0; i < k; i++)
+		appendStringInfo(&buf, "%s%s", i > 0 ? ", " : "",
+						 get_attname(relid, vars[i]->varattno, false));
+	appendStringInfoChar(&buf, ')');
+	return buf.data;
+}
+
+static void
+rjs_trace_group(PlannerInfo *root, Var **varsA, Var **varsB, int k,
+				const char *what)
+{
+	ereport(NOTICE,
+			(errmsg("pg_refjoinsel: group %s = %s: %s",
+					rjs_columns_desc(root, varsA, k),
+					rjs_columns_desc(root, varsB, k),
+					what)));
+}
+
+/*
+ * Number of distinct combinations of the columns 'vars' of 'rel' in the
+ * whole table: from ndistinct statistics on exactly these columns if there
+ * are some, else the product of the per-column numbers, clamped to the
+ * number of rows.  Returns false if some per-column number is a default.
+ */
+static bool
+rjs_joint_ndistinct(PlannerInfo *root, RelOptInfo *rel, bool inh,
+					Var **vars, int k, double *result)
+{
+	Bitmapset  *attrs = NULL;
+	ListCell   *lc;
+	double		nd = 1.0;
+
+	for (int i = 0; i < k; i++)
+		attrs = bms_add_member(attrs, vars[i]->varattno);
+
+	if (k >= 2)
+	{
+		foreach(lc, rel->statlist)
+		{
+			StatisticExtInfo *info = (StatisticExtInfo *) lfirst(lc);
+			MVNDistinct *mvnd;
+
+			if (info->kind != STATS_EXT_NDISTINCT || info->inherit != inh ||
+				!bms_is_subset(attrs, info->keys))
+				continue;
+
+			mvnd = statext_ndistinct_load(info->statOid, inh);
+			for (uint32 i = 0; i < mvnd->nitems; i++)
+			{
+				MVNDistinctItem *item = &mvnd->items[i];
+				Bitmapset  *iattrs = NULL;
+
+				if (item->nattributes != k)
+					continue;
+				for (int j = 0; j < item->nattributes; j++)
+					iattrs = bms_add_member(iattrs,
+											item->attributes[j] > 0 ?
+											item->attributes[j] : 0);
+				if (bms_equal(iattrs, attrs))
+				{
+					*result = Max(item->ndistinct, 1.0);
+					return true;
+				}
+			}
+		}
+	}
+
+	for (int i = 0; i < k; i++)
+	{
+		VariableStatData vardata;
+		bool		isdefault;
+
+		examine_variable(root, (Node *) vars[i], 0, &vardata);
+		nd *= get_variable_numdistinct(&vardata, &isdefault);
+		ReleaseVariableStats(vardata);
+		if (isdefault)
+			return false;
+	}
+	if (rel->tuples > 0)
+		nd = Min(nd, rel->tuples);
+	*result = Max(nd, 1.0);
+	return true;
+}
+
+/*
+ * Choose an index of P in which a combination of values of all group
+ * columns can be looked up in one descent: its key columns up to the last
+ * group column are the group columns (each once, in any order) or bound by
+ * "column = constant".  Prefer the fewest constant-bound columns.
+ */
+static bool
+rjs_choose_group_index(PlannerInfo *root, RelOptInfo *relP, Node **nodesP,
+					   Oid *opsP, Oid *colls, int k, RjsIndexPlan *plan)
+{
+	ListCell   *lc;
+	bool		have_plan = false;
+	int			best_nconst = 0;
+
+	foreach(lc, relP->indexlist)
+	{
+		IndexOptInfo *index = (IndexOptInfo *) lfirst(lc);
+		RjsIndexPlan cand;
+		bool		used[RJS_MAX_GROUP] = {0};
+		int			nbound = 0;
+		int			nconst = 0;
+		int			pos;
+
+		if (index->relam != BTREE_AM_OID ||
+			index->hypothetical ||
+			index->indpred != NIL)
+			continue;
+
+		cand.const_sel = 1.0;
+		for (pos = 0; pos < index->nkeycolumns && nbound < k; pos++)
+		{
+			Selectivity s;
+			int			d;
+
+			for (d = 0; d < k; d++)
+			{
+				if (!used[d] &&
+					match_index_to_operand(nodesP[d], pos, index) &&
+					RjsIndexCollMatches(index->indexcollations[pos], colls[d]) &&
+					get_op_opfamily_strategy(opsP[d], index->opfamily[pos]) ==
+					BTEqualStrategyNumber)
+					break;
+			}
+			if (d < k)
+			{
+				Oid			lefttype;
+				Oid			righttype;
+
+				used[d] = true;
+				nbound++;
+				op_input_types(opsP[d], &lefttype, &righttype);
+				ScanKeyEntryInitialize(&cand.skeys[pos],
+									   0,
+									   pos + 1,
+									   BTEqualStrategyNumber,
+									   righttype,
+									   index->indexcollations[pos],
+									   get_opcode(opsP[d]),
+									   (Datum) 0);
+				cand.valkey[d] = pos;
+				continue;
+			}
+
+			if (rjs_const_scankey(root, relP, index, pos, &cand.skeys[pos], &s))
+			{
+				nconst++;
+				cand.const_sel *= s;
+				continue;
+			}
+			break;
+		}
+		if (nbound < k)
+			continue;
+
+		if (have_plan &&
+			(nconst > best_nconst ||
+			 (nconst == best_nconst && index->indexoid >= plan->index->indexoid)))
+			continue;
+
+		plan->index = index;
+		plan->nkeys = pos;
+		memcpy(plan->skeys, cand.skeys, sizeof(ScanKeyData) * pos);
+		plan->nvals = k;
+		memcpy(plan->valkey, cand.valkey, sizeof(int) * k);
+		plan->nenum = 0;
+		plan->ncombos = 1;
+		plan->const_sel = cand.const_sel;
+		plan->enum_sel = 1.0;
+		plan->enum_join_sel = 1.0;
+		best_nconst = nconst;
+		have_plan = true;
+	}
+
+	return have_plan;
+}
+
+/* Does an MCV item's value (possibly NULL) pass a test? */
+static bool
+rjs_item_passes(RjsValueTest *test, Datum value, bool isnull)
+{
+	if (isnull)
+		return test->kind == RJS_TEST_NULL && !test->is_not_null;
+	return rjs_value_passes(test, value);
+}
+
+/*
+ * Estimate the group with relation M ('m_is_1': the relation of var1) as
+ * the side whose multi-column MCV list is probed against an index of P.
+ * Runs in a temporary memory context set up by the caller.
+ */
+static bool
+rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
+				   Selectivity *result, const char **reason)
+{
+	Var		   *varsM[RJS_MAX_GROUP];
+	Var		   *varsP[RJS_MAX_GROUP];
+	Node	   *nodesP[RJS_MAX_GROUP];
+	Oid			opsP[RJS_MAX_GROUP];
+	Oid			colls[RJS_MAX_GROUP];
+	int			dimM[RJS_MAX_GROUP];
+	int16		typlen[RJS_MAX_GROUP];
+	bool		typbyval[RJS_MAX_GROUP];
+	AttrNumber	dimattr[STATS_MAX_DIMENSIONS];
+	int			ndims = 0;
+	RelOptInfo *relM;
+	RelOptInfo *relP;
+	RangeTblEntry *rteM;
+	StatisticExtInfo *stat = NULL;
+	ListCell   *lc;
+	List	   *tests = NIL;
+	bool		have_tests = false;
+	bool		have_nongroup = false;
+	Selectivity same_sel = 1.0;
+	Selectivity nongroup_sel = 1.0;
+	RjsIndexPlan plan;
+	double		ndM;
+	double		ndP;
+	double		nullM = 1.0;
+	double		nullP = 1.0;
+	MCVList    *mcv;
+	Datum	   *pvalues;
+	float4	   *pfreqs;
+	int			nout = 0;
+	int			nexcluded = 0;
+	double		mass_excluded = 0.0;
+	int			nexam;
+	double		minfreq;
+	RjsProbe	probe;
+	double		avail;
+	double		ndMeff;
+	double		ndPc;
+	int			attno;
+
+	for (int i = 0; i < k; i++)
+	{
+		varsM[i] = m_is_1 ? cands[i].var1 : cands[i].var2;
+		varsP[i] = m_is_1 ? cands[i].var2 : cands[i].var1;
+		nodesP[i] = m_is_1 ? cands[i].node2 : cands[i].node1;
+		/* The operator in "P column op value of M" form */
+		opsP[i] = m_is_1 ? get_commutator(cands[i].opno) : cands[i].opno;
+		colls[i] = cands[i].collation;
+		if (!OidIsValid(opsP[i]))
+		{
+			*reason = "operator has no commutator";
+			return false;
+		}
+	}
+
+	relM = find_base_rel(root, varsM[0]->varno);
+	relP = find_base_rel(root, varsP[0]->varno);
+	rteM = planner_rt_fetch(relM->relid, root);
+
+	if (!rjs_rel_is_probeable(root, relP))
+	{
+		*reason = "the probed side is not a plain table";
+		return false;
+	}
+
+	/* The MCV statistics with the fewest columns that covers the group */
+	foreach(lc, relM->statlist)
+	{
+		StatisticExtInfo *info = (StatisticExtInfo *) lfirst(lc);
+		bool		covers = true;
+
+		if (info->kind != STATS_EXT_MCV || info->inherit != rteM->inh)
+			continue;
+		for (int i = 0; i < k && covers; i++)
+			covers = bms_is_member(varsM[i]->varattno, info->keys);
+		if (!covers)
+			continue;
+		if (stat != NULL &&
+			(bms_num_members(info->keys) > bms_num_members(stat->keys) ||
+			 (bms_num_members(info->keys) == bms_num_members(stat->keys) &&
+			  info->statOid > stat->statOid)))
+			continue;
+		stat = info;
+	}
+	if (stat == NULL)
+	{
+		/* The usual case, not worth a trace line */
+		*reason = NULL;
+		return false;
+	}
+
+	/* Dimensions of the items: the columns in attnum order, then expressions */
+	attno = -1;
+	while ((attno = bms_next_member(stat->keys, attno)) >= 0)
+		dimattr[ndims++] = attno;
+	for (int i = 0; i < k; i++)
+	{
+		for (int d = 0; d < ndims; d++)
+		{
+			if (dimattr[d] == varsM[i]->varattno)
+				dimM[i] = d;
+		}
+	}
+
+	/* Conditions of M on the columns of the statistics object */
+	foreach(lc, relM->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		if (rinfo->pseudoconstant)
+			continue;
+		for (int d = 0; d < ndims; d++)
+		{
+			Var			colvar = *varsM[0];
+			RjsValueTest *test;
+			RjsItemTest *itest;
+			Selectivity s;
+			bool		ingroup = false;
+
+			colvar.varattno = dimattr[d];
+			test = rjs_make_value_test((Node *) rinfo->clause, &colvar);
+			if (test == NULL)
+				continue;
+			if (!rjs_column_selectable(root, relM->relid, dimattr[d]))
+				break;
+
+			for (int i = 0; i < k; i++)
+				ingroup |= (dimM[i] == d);
+
+			itest = (RjsItemTest *) palloc(sizeof(RjsItemTest));
+			itest->dim = d;
+			itest->nongroup = !ingroup;
+			itest->test = test;
+			tests = lappend(tests, itest);
+
+			s = clause_selectivity(root, (Node *) rinfo, 0, JOIN_INNER, NULL);
+			same_sel *= s;
+			have_tests = true;
+			if (!ingroup)
+			{
+				nongroup_sel *= s;
+				have_nongroup = true;
+			}
+			break;
+		}
+	}
+
+	/*
+	 * A single clause gains nothing over its per-column MCV list unless the
+	 * other columns of the statistics narrow the values down.
+	 */
+	if (k == 1 && !have_nongroup)
+	{
+		*reason = NULL;
+		return false;
+	}
+
+	if (!rjs_choose_group_index(root, relP, nodesP, opsP, colls, k, &plan))
+	{
+		*reason = "no index covers the columns of the probed side";
+		return false;
+	}
+
+	if (!rjs_joint_ndistinct(root, relM, rteM->inh, varsM, k, &ndM) ||
+		!rjs_joint_ndistinct(root, relP, false, varsP, k, &ndP))
+	{
+		*reason = "number of distinct values is unknown";
+		return false;
+	}
+
+	for (int i = 0; i < k; i++)
+	{
+		VariableStatData vardata;
+
+		examine_variable(root, (Node *) varsM[i], 0, &vardata);
+		nullM *= 1.0 - rjs_nullfrac(&vardata);
+		ReleaseVariableStats(vardata);
+		examine_variable(root, (Node *) varsP[i], 0, &vardata);
+		nullP *= 1.0 - rjs_nullfrac(&vardata);
+		ReleaseVariableStats(vardata);
+	}
+	nullM = 1.0 - nullM;
+	nullP = 1.0 - nullP;
+
+	mcv = statext_mcv_load(stat->statOid, rteM->inh);
+	if (mcv == NULL || mcv->nitems == 0)
+	{
+		*reason = "the MCV statistics is empty";
+		return false;
+	}
+	for (int i = 0; i < k; i++)
+		get_typlenbyval(mcv->types[dimM[i]], &typlen[i], &typbyval[i]);
+
+	/* Select the items to probe, most frequent first */
+	pvalues = (Datum *) palloc(sizeof(Datum) * rjs_max_probes * k);
+	pfreqs = (float4 *) palloc(sizeof(float4) * rjs_max_probes);
+	nexam = Min(mcv->nitems, rjs_max_probes * RJS_FILTER_FACTOR);
+	for (int it = 0; it < nexam && nout < rjs_max_probes; it++)
+	{
+		MCVItem    *item = &mcv->items[it];
+		bool		pass = true;
+		bool		group_fail = false;
+		bool		merged = false;
+
+		foreach(lc, tests)
+		{
+			RjsItemTest *itest = (RjsItemTest *) lfirst(lc);
+
+			if (!rjs_item_passes(itest->test, item->values[itest->dim],
+								 item->isnull[itest->dim]))
+			{
+				pass = false;
+				group_fail |= !itest->nongroup;
+			}
+		}
+		if (!pass)
+		{
+			mass_excluded += item->frequency;
+			if (group_fail)
+				nexcluded++;
+			continue;
+		}
+
+		/* A NULL in a join column has no partner */
+		for (int i = 0; i < k && pass; i++)
+			pass = !item->isnull[dimM[i]];
+		if (!pass)
+		{
+			nexcluded++;
+			continue;
+		}
+
+		/* Items that differ only in other columns are one value for us */
+		for (int j = 0; j < nout && !merged; j++)
+		{
+			bool		same = true;
+
+			for (int i = 0; i < k && same; i++)
+				same = datumIsEqual(pvalues[j * k + i],
+									item->values[dimM[i]],
+									typbyval[i], typlen[i]);
+			if (same)
+			{
+				pfreqs[j] += item->frequency;
+				merged = true;
+			}
+		}
+		if (merged)
+			continue;
+
+		for (int i = 0; i < k; i++)
+			pvalues[nout * k + i] = item->values[dimM[i]];
+		pfreqs[nout] = item->frequency;
+		nout++;
+	}
+	minfreq = mcv->items[mcv->nitems - 1].frequency;
+
+	if (nout == 0)
+	{
+		*reason = "no MCV item passes the conditions";
+		return false;
+	}
+
+	rjs_probe_index(planner_rt_fetch(relP->relid, root)->relid,
+					&plan, pvalues, pfreqs, nout, &probe);
+	if (probe.nprobed == 0)
+	{
+		*reason = "no value could be probed";
+		return false;
+	}
+	probe.nexcluded = nexcluded;
+
+	avail = 1.0 - nullM;
+	if (have_tests)
+		avail = Min(same_sel, Max(avail - mass_excluded, 0.0));
+	ndMeff = have_nongroup ?
+		rjs_subset_ndistinct(ndM, relM->tuples, nongroup_sel) : ndM;
+	ndPc = rjs_subset_ndistinct(ndP, relP->tuples, plan.const_sel);
+
+	*result = rjs_compute_selectivity(&probe, minfreq, ndMeff, avail,
+									  ndP, ndPc, ndPc, nullP,
+									  have_tests ? same_sel : 1.0);
+
+	if (rjs_trace)
+	{
+		char		buf[256];
+
+		snprintf(buf, sizeof(buf),
+				 "statistics %s, index %s: probed %d, found %d, ndistinct %.0f / %.0f",
+				 rjs_stat_name(stat->statOid),
+				 get_rel_name(plan.index->indexoid),
+				 probe.nprobed, probe.nfound, ndMeff, ndP);
+		elog(DEBUG1, "pg_refjoinsel: mass_probed %g mass_found %g nexcluded %d avail %g minfreq %g ndPc %g nullP %g selec %g",
+			 probe.mass_probed, probe.mass_found, probe.nexcluded, avail, minfreq, ndPc, nullP, *result);
+		rjs_trace_group(root, varsM, varsP, k, buf);
+	}
+
+	return true;
+}
+
+/*
+ * Try the multi-column path for a group of k clauses between the same two
+ * relations.  Both orientations are tried, relation 1 as M first.
+ */
+static bool
+rjs_group_compute(PlannerInfo *root, RjsCand *cands, int k,
+				  Selectivity *result)
+{
+	const char *reason = NULL;
+	Var		   *vars1[RJS_MAX_GROUP];
+	Var		   *vars2[RJS_MAX_GROUP];
+	MemoryContext tmpcxt;
+	MemoryContext oldcxt;
+	bool		applied = false;
+
+	for (int i = 0; i < k; i++)
+	{
+		vars1[i] = cands[i].var1;
+		vars2[i] = cands[i].var2;
+
+		for (int j = 0; j < i; j++)
+		{
+			if (vars1[i]->varattno == vars1[j]->varattno ||
+				vars2[i]->varattno == vars2[j]->varattno)
+				reason = "a column takes part in two clauses";
+		}
+		if (reason == NULL &&
+			(!rjs_column_selectable(root, vars1[i]->varno, vars1[i]->varattno) ||
+			 !rjs_column_selectable(root, vars2[i]->varno, vars2[i]->varattno)))
+			reason = "no privilege to read the columns";
+		if (reason == NULL && OidIsValid(cands[i].collation) &&
+			!get_collation_isdeterministic(cands[i].collation))
+			reason = "non-deterministic collation";
+		if (reason == NULL && !rjs_eclass_allows(root, vars1[i], vars2[i]))
+			reason = "equated to another column without MCV list";
+	}
+
+	if (reason == NULL)
+	{
+		tmpcxt = AllocSetContextCreate(CurrentMemoryContext,
+									   "pg_refjoinsel group",
+									   ALLOCSET_DEFAULT_SIZES);
+		oldcxt = MemoryContextSwitchTo(tmpcxt);
+
+		applied = rjs_group_oriented(root, cands, k, true, result, &reason);
+		if (!applied)
+		{
+			const char *reason1 = reason;
+
+			applied = rjs_group_oriented(root, cands, k, false, result, &reason);
+			if (!applied && reason == NULL)
+				reason = reason1;
+		}
+
+		MemoryContextSwitchTo(oldcxt);
+		MemoryContextDelete(tmpcxt);
+	}
+
+	/*
+	 * For a single clause the multi-column path is only an opportunity; the
+	 * per-column path follows and reports on its own.
+	 */
+	if (!applied && reason != NULL && rjs_trace && k > 1)
+	{
+		char		buf[256];
+
+		snprintf(buf, sizeof(buf), "multicolumn not applied (%s)", reason);
+		rjs_trace_group(root, vars1, vars2, k, buf);
+	}
+
+	return applied;
+}
+
+/*
+ * The selectivity of a group of join clauses between two relations, if the
+ * multi-column path applies.  Cached for the rest of the planning, like the
+ * per-column results.
+ */
+static bool
+rjs_group_selectivity(PlannerInfo *root, RjsCand *cands, int k,
+					  Selectivity *selec)
+{
+	RjsCache   *cache = rjs_get_cache(root);
+	RjsGroupKey key;
+	RjsGroupEntry *entry;
+	bool		found;
+	bool		applied;
+	Selectivity result = 0.0;
+
+	if (cache == NULL || k > RJS_MAX_GROUP)
+		return false;
+
+	memset(&key, 0, sizeof(key));
+	key.root = root;
+	key.varno1 = cands[0].var1->varno;
+	key.varno2 = cands[0].var2->varno;
+	key.nclauses = k;
+	for (int i = 0; i < k; i++)
+	{
+		key.attno1[i] = cands[i].var1->varattno;
+		key.attno2[i] = cands[i].var2->varattno;
+		key.opno[i] = cands[i].opno;
+		key.collation[i] = cands[i].collation;
+	}
+
+	entry = (RjsGroupEntry *) hash_search(cache->grouptab, &key,
+										  HASH_FIND, NULL);
+	if (entry != NULL)
+	{
+		*selec = entry->selec;
+		return entry->applied;
+	}
+
+	applied = rjs_group_compute(root, cands, k, &result);
+
+	/* Enter the result only now: the computation may throw an error */
+	entry = (RjsGroupEntry *) hash_search(cache->grouptab, &key,
+										  HASH_ENTER, &found);
+	entry->applied = applied;
+	entry->selec = result;
+
+	*selec = result;
+	return applied;
+}
+
+/*
+ * Estimate the candidate clauses: group by pair of relations, try the
+ * multi-column path for each group, else each clause on its own.  Marks
+ * the clauses estimated here and returns the product of their
+ * selectivities.
+ */
+static Selectivity
+rjs_estimate_candidates(PlannerInfo *root, RjsCand *cands, int ncands)
+{
+	Selectivity s = 1.0;
+	int			i = 0;
+
+	qsort(cands, ncands, sizeof(RjsCand), rjs_cand_cmp);
+
+	while (i < ncands)
+	{
+		int			j = i + 1;
+		int			k;
+		Selectivity sel;
+
+		while (j < ncands &&
+			   cands[j].var1->varno == cands[i].var1->varno &&
+			   cands[j].var2->varno == cands[i].var2->varno)
+			j++;
+		k = j - i;
+
+		if (rjs_multicolumn && k <= RJS_MAX_GROUP &&
+			rjs_group_selectivity(root, &cands[i], k, &sel))
+		{
+			for (int c = i; c < j; c++)
+				cands[c].consumed = true;
+			s *= sel;
+		}
+		else
+		{
+			for (int c = i; c < j; c++)
+			{
+				if (rjs_pair_selectivity(root, cands[c].opno,
+										 cands[c].collation,
+										 cands[c].node1, cands[c].node2,
+										 &sel))
+				{
+					cands[c].consumed = true;
+					s *= sel;
+				}
+			}
+		}
+		i = j;
+	}
+
+	return s;
+}
+
+/*
+ * The detour of clauselist_selectivity_ext().  Estimates the join clauses
+ * it can and leaves the rest of the list to the original function.
+ */
+static Selectivity
+rjs_clauselist_detour(PlannerInfo *root, List *clauses, int varRelid,
+					  JoinType jointype, SpecialJoinInfo *sjinfo,
+					  bool use_extended_stats)
+{
+	RjsCand    *cands;
+	int			ncands = 0;
+	int			nconsumed = 0;
+	bool	   *consumed;
+	ListCell   *lc;
+	Selectivity s = 1.0;
+	List	   *rest = NIL;
+
+	if (!rjs_enable || !rjs_clauselist || rjs_max_probes <= 0 ||
+		rjs_detour_depth > 0 || rjs_divisor_depth > 0 ||
+		!use_extended_stats || root == NULL || clauses == NIL ||
+		jointype == JOIN_SEMI || jointype == JOIN_ANTI ||
+		(sjinfo != NULL &&
+		 (sjinfo->jointype == JOIN_SEMI || sjinfo->jointype == JOIN_ANTI)))
+		return rjs_clauselist_original(root, clauses, varRelid, jointype,
+									   sjinfo, use_extended_stats);
+
+	/* Cheap test first: is there any join clause at all? */
+	foreach(lc, clauses)
+	{
+		Node	   *c = (Node *) lfirst(lc);
+
+		if (IsA(c, RestrictInfo) &&
+			bms_num_members(((RestrictInfo *) c)->clause_relids) == 2 &&
+			IsA(((RestrictInfo *) c)->clause, OpExpr))
+			break;
+	}
+	if (lc == NULL)
+		return rjs_clauselist_original(root, clauses, varRelid, jointype,
+									   sjinfo, use_extended_stats);
+
+	cands = (RjsCand *) palloc(sizeof(RjsCand) * list_length(clauses));
+
+	rjs_detour_depth++;
+	PG_TRY();
+	{
+		foreach(lc, clauses)
+		{
+			if (rjs_candidate(root, (Node *) lfirst(lc), varRelid,
+							  &cands[ncands]))
+			{
+				cands[ncands].listidx = foreach_current_index(lc);
+				ncands++;
+			}
+		}
+		if (ncands > 0)
+			s = rjs_estimate_candidates(root, cands, ncands);
+	}
+	PG_FINALLY();
+	{
+		rjs_detour_depth--;
+	}
+	PG_END_TRY();
+
+	consumed = (bool *) palloc0(sizeof(bool) * list_length(clauses));
+	for (int i = 0; i < ncands; i++)
+	{
+		if (cands[i].consumed)
+		{
+			consumed[cands[i].listidx] = true;
+			nconsumed++;
+		}
+	}
+	pfree(cands);
+
+	if (nconsumed == 0)
+	{
+		pfree(consumed);
+		return rjs_clauselist_original(root, clauses, varRelid, jointype,
+									   sjinfo, use_extended_stats);
+	}
+
+	foreach(lc, clauses)
+	{
+		if (!consumed[foreach_current_index(lc)])
+			rest = lappend(rest, lfirst(lc));
+	}
+	pfree(consumed);
+
+	if (rest != NIL)
+	{
+		s *= rjs_clauselist_original(root, rest, varRelid, jointype,
+									 sjinfo, use_extended_stats);
+		list_free(rest);
+	}
+
+	CLAMP_PROBABILITY(s);
+	return s;
+}
+
+/*
  * Join selectivity estimator.  Signature and meaning are those of
  * eqjoinsel().
  */
@@ -2015,5 +2982,35 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
+	DefineCustomBoolVariable("pg_refjoinsel.clauselist",
+							 "Estimates whole lists of join clauses by intercepting clauselist_selectivity_ext().",
+							 "Has no effect if the interception could not be installed.",
+							 &rjs_clauselist,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pg_refjoinsel.multicolumn",
+							 "Estimates join clauses between two relations together, from multi-column MCV statistics.",
+							 NULL,
+							 &rjs_multicolumn,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
 	MarkGUCPrefixReserved("pg_refjoinsel");
+
+	if (!rjs_detour_active)
+	{
+		const char *reason = NULL;
+
+		if (rjs_detour_install(rjs_clauselist_detour, &reason))
+			rjs_detour_active = true;
+		else
+			ereport(WARNING,
+					(errmsg("pg_refjoinsel: clause-list estimation is not available: %s",
+							reason)));
+	}
 }
