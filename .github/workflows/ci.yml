@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [18]
+    name: PostgreSQL ${{ matrix.pg }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL ${{ matrix.pg }} from PGDG
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }}
+          echo "/usr/lib/postgresql/${{ matrix.pg }}/bin" >> $GITHUB_PATH
+
+      - name: Build and install
+        run: |
+          PGC=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+          make USE_PGXS=1 PG_CONFIG=$PGC COPT=-Werror
+          sudo make USE_PGXS=1 PG_CONFIG=$PGC install
+
+      - name: Start an instance
+        run: |
+          initdb -D $RUNNER_TEMP/data --locale=C -A trust > /dev/null
+          pg_ctl -D $RUNNER_TEMP/data -l $RUNNER_TEMP/server.log \
+                 -o "-c unix_socket_directories=$RUNNER_TEMP -c port=5432" -w start
+
+      - name: Regression tests
+        run: |
+          make USE_PGXS=1 PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
+               installcheck PGHOST=$RUNNER_TEMP PGPORT=5432
+
+      - name: Show differences
+        if: failure()
+        run: |
+          cat regression.diffs || true
+          cat $RUNNER_TEMP/server.log || true

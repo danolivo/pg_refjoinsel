@@ -1,0 +1,5 @@
+# pg_refjoinsel extension
+comment = 'Refine equi-join selectivity by probing MCV values through an index'
+default_version = '1.0'
+module_pathname = '$libdir/pg_refjoinsel'
+relocatable = false
