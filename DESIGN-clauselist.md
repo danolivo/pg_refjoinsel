@@ -252,6 +252,57 @@ opno, collation)`, up to `RJS_MAX_GROUP` = 8 clauses). Larger groups do
 not use the multi-column path. The value is `applied` and `selec`. The same
 group gives the same number in join mode and in parameterized mode.
 
+## 4a. Reading a small probed side
+
+Both paths need a btree index on the probed side P. The case they missed
+most often is a small table without one: an application fills a temporary
+table with a few dozen keys (frequently the most frequent values of a large
+table) and joins it, unindexed, to that table. ANALYZE of such a table gives
+no MCV list, as every key is unique, and eqjoinsel() falls back on
+1/max(nd1, nd2). On the test stand one such join was estimated at 29
+thousand rows instead of 1.9 million, and the plan chosen on that number
+sorted the whole input instead of hashing it.
+
+If P has no usable index and at most `scan_max_pages` pages
+(`RelationGetNumberOfBlocks`, not `relpages`, since such tables are often
+not analyzed), it is read once with `table_beginscan()` under
+`GetActiveSnapshot()`: the snapshot the planner runs under, so the pass sees
+what the query will see, including rows inserted earlier in the transaction.
+Without an active snapshot nothing is read. Simple conditions of the query on
+single columns of P (the same forms as the tests on M, and only on columns
+the user may read in full) are applied to the rows; other conditions are
+taken to be independent, as the planner takes them.
+
+The pass builds a hash set of P's join-column combinations with their row
+counts, hashing with the left hash function of each join operator
+(`get_op_hash_functions()`); the MCV values of M are hashed with the right
+one and compared with the operator's function, as a hash join compares. All
+MCV values (or extended MCV items) that pass M's conditions are looked up;
+`max_probes` does not apply. With R the rows of P that pass its conditions:
+
+```
+selectivity = sum over combinations v of P of  freq_M(v) * count_P(v) / R
+              / (selectivity of M's conditions on the join columns)
+
+freq_M(v) = the MCV frequency of v, if the list has v and v passes M's conditions
+          = (avail - MCV mass passing) / (ndM - values passing - values excluded),
+            if v is outside the list and passes M's conditions on the join columns
+          = 0 otherwise
+```
+
+At most `ndM_rest` combinations of P can match the rest of M; if P has more,
+their rows count in proportion. As in the probe formula, the result is never
+less than if one row of P had a partner as frequent as the rarest MCV value
+(capped at 0.1), because M's statistics may be older than P. P with no
+qualifying rows is left to the core: it may be filled before execution. The
+skew rule of the multi-column path does not apply, since P's counts are
+exact, and P needs no statistics of its own.
+
+Only operators with hash support qualify, and their equality and hash
+functions must be immutable (and the equality function strict). M's
+conditions on a join column are applied to P's values only if both columns
+have the same type, since the tests take M's type.
+
 ## 5. Consistency
 
 For a parameterized path on R with the outer side O, the rows per probe are
@@ -289,6 +340,7 @@ Known limits of the consistency:
 |---|---|---|
 | `pg_refjoinsel.clauselist` | on | use the detour (no effect if the patch failed) |
 | `pg_refjoinsel.multicolumn` | on | try the multi-column path |
+| `pg_refjoinsel.scan_max_pages` | 16 | read a probed side without a usable index if it has at most this many pages (0: never) |
 
 `pg_refjoinsel_detour_status()` (SQL, after `CREATE EXTENSION`) returns
 `installed`, `failure`, and this backend's counters `calls` (detour
@@ -301,7 +353,13 @@ The existing GUCs (`enable`, `max_probes`, `max_prefix_values`, `tail`,
 ```
 pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, index p_xy: probed N, found F, ndistinct NDM / NDP
 pg_refjoinsel: group m(a, b) = p(x, y): multicolumn not applied (<reason>)
+pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, scan of p (N pages, R rows): looked up L, found F, ndistinct NDM / NDP
+pg_refjoinsel: m.a against a scan of p (N pages, R rows, V values): looked up L, found F
 ```
+
+For a scan, `NDP` is the exact number of distinct combinations among the
+rows that pass P's conditions, and `L` counts every MCV value or item of M
+that passes M's conditions.
 
 ` (product)` after `NDM` means that no ndistinct statistics and no unique
 index gave the number, and it is the product of the per-column numbers.
