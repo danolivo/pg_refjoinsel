@@ -2328,6 +2328,24 @@ rjs_rel_has_mcv_stats(RelOptInfo *rel, bool inh, Var **vars, int k)
 	return false;
 }
 
+/* Has every one of the columns 'vars' a per-column MCV list? */
+static bool
+rjs_all_columns_have_mcv(PlannerInfo *root, Var **vars, int k)
+{
+	for (int i = 0; i < k; i++)
+	{
+		VariableStatData vardata;
+		bool		has;
+
+		examine_variable(root, (Node *) vars[i], 0, &vardata);
+		has = rjs_has_mcv(&vardata);
+		ReleaseVariableStats(vardata);
+		if (!has)
+			return false;
+	}
+	return true;
+}
+
 /* Does a unique index of 'rel' have all its key columns among 'vars'? */
 static bool
 rjs_has_unique_index(RelOptInfo *rel, Var **vars, int k)
@@ -2561,12 +2579,16 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 
 	/*
 	 * The formula takes every combination of P to be equally frequent.  If
-	 * P has MCV statistics of its own on these columns, it is skewed there
-	 * (a self-join, a many-to-many join), and the estimate would be far too
-	 * low.  Leave it to the core, as main leaves a pair with MCV lists on
-	 * both sides to eqjoinsel().  A unique index makes P uniform anyway.
+	 * P is skewed on these columns (a self-join, a many-to-many join), the
+	 * estimate would be far too low: leave it to the core, as main leaves a
+	 * pair with MCV lists on both sides to eqjoinsel().  P counts as skewed
+	 * if it has MCV statistics on the columns, or a per-column MCV list on
+	 * every one of them: a combination is never more frequent than any of
+	 * its values, so one column without a list rules heavy combinations
+	 * out.  A unique index makes P uniform anyway.
 	 */
-	if (rjs_rel_has_mcv_stats(relP, false, varsP, k) &&
+	if ((rjs_rel_has_mcv_stats(relP, false, varsP, k) ||
+		 rjs_all_columns_have_mcv(root, varsP, k)) &&
 		!rjs_has_unique_index(relP, varsP, k))
 	{
 		*reason = "MCV statistics on both sides";

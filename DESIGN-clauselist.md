@@ -134,9 +134,12 @@ Requirements:
    enumerated. Preference, as in `main`: the most constant-bound columns,
    then the lowest index OID.
 6. P is uniform on its group columns as far as we know. If P has MCV
-   statistics covering them, as in a self-join or a many-to-many join,
-   and no unique index has all its key columns among them, the
-   orientation is declined ("MCV statistics on both sides"). The formula
+   statistics covering them, or a per-column MCV list on every one of
+   them, as in a self-join or a many-to-many join, and no unique index has
+   all its key columns among them, the orientation is declined ("MCV
+   statistics on both sides"). One group column without a list is enough
+   to rule out heavy combinations, because a combination is never more
+   frequent than any of its values. The formula
    takes every combination of P to be equally frequent, and with a skewed
    P it underestimated 20 to 50 times in the tests. If both orientations
    are declined, the per-column path normally declines too (MCV lists on
