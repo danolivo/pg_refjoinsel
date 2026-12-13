@@ -160,6 +160,51 @@ rows has to be walked until `VACUUM` removes them. Lookups stop for a pair of
 columns after 100 heap pages were visited in vain. They may also set hint
 bits and mark dead index entries, as any index scan does.
 
+## Branch `master`: estimating whole clause lists (prototype)
+
+This branch adds a second way to use the estimator, which needs neither
+`CREATE EXTENSION` nor `ALTER OPERATOR`. When the library is loaded, it
+redirects the planner's `clauselist_selectivity_ext()` in the running
+server to its own function, at run time (x86-64 Linux only). That function
+sees every list of clauses the planner estimates. It groups the join clauses
+of a list by pair of relations, estimates each group, and passes the rest of
+the list to the original function.
+
+* **Multi-column path.** If one side of a group has `CREATE STATISTICS ...
+  (mcv)` on all its join columns and the other side has a btree index whose
+  key columns are those columns (in any order, possibly after columns fixed by
+  `column = constant`), the most frequent combinations are looked up in the
+  index in one descent each. The group gets one selectivity instead of a
+  product of per-column guesses. Conditions of the MCV side on any column of
+  the statistics object filter the combinations first. So a composite
+  reference `(type, id)` joined on `id` alone, with `type = constant` on the
+  referencing side, is probed with only the ids of that type.
+* **Per-column path.** Otherwise each clause of the group is estimated as
+  described above, as if its operator were attached. This also covers a
+  relation joined to several others in one step (`r.a = s.a AND r.b =
+  t.b`).
+
+The same number is used for the size of the join and for the rows of a
+parameterized inner scan, so the two agree. Create the statistics as `(mcv,
+ndistinct)`: without the ndistinct part, the number of distinct combinations
+is taken as the product of the columns' numbers, which is too high for
+correlated columns.
+
+Load the library with `shared_preload_libraries` (one patch in the
+postmaster, inherited by every backend), `session_preload_libraries` or
+`LOAD 'pg_refjoinsel'`. New parameters:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `pg_refjoinsel.clauselist` | `on` | Use the clause-list interception. |
+| `pg_refjoinsel.multicolumn` | `on` | Try the multi-column path for groups of clauses. |
+
+**This is a prototype for test systems.** It rewrites machine code of the
+running server. If the entry of the function does not look as expected, it
+patches nothing and logs a WARNING. The design, the formulas and the
+decisions still open are in [DESIGN-clauselist.md](DESIGN-clauselist.md).
+`examples/clauselist-demo.sql` shows both paths.
+
 ## Installation
 
     make USE_PGXS=1 install
