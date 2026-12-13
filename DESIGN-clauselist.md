@@ -339,15 +339,28 @@ path does not apply, and P needs no statistics of its own.
 **Side effects and cost.** Reading a permanent table while planning counts
 as a sequential scan in the statistics views, takes a predicate lock under
 SERIALIZABLE even for a bare EXPLAIN, and may prune pages (and write WAL);
-hence `scan_permanent = off` by default. A temporary table of one page costs
-about 13 µs of planning per pair on an optimized build, most of it hashing
-M's MCV values through fmgr; a 16-page table of 3600 keys about 270 µs,
-hence the default of 4 pages. P is read again for every pair and
-orientation and for every subquery level (the result cache is per
-PlannerInfo); sharing one pass per relation and planner run, and hashing
-M's MCV list once, are left for later. A generic plan keeps the selectivity
-from P's contents at planning time: DML on a temporary table does not
-invalidate it.
+hence `scan_permanent = off` by default. Reading a temporary table still
+counts as a sequential scan of it.
+
+Measured on an optimized build (planning time added per pair, MCV list of
+500): about 9 µs for a one-page table, 42-50 µs for four pages, about
+160 µs for 16 pages of 2400 keys, roughly 12 µs per page; at a statistics
+target of 10000 the decompression of M's MCV list and the hashing of its
+values dominate. A UNION ALL of 8 branches with 3 such joins each gained
+11% planning time with one-page tables and 49% with four-page ones. Hence
+the default of 4 pages and the ceiling of 64.
+
+The lookups of M's values stop once every combination of P has been found,
+when the values are distinct (per-column, or an extended MCV list on exactly
+the join columns): for a table holding frequent keys of a large one this
+skips most of M's list. P is read again for every pair and orientation, for
+every subquery level (the result cache is per PlannerInfo), and up to three
+times for one join when the group, subgroup and per-column paths all try
+it; a cache of passes per planner run would save about 35 µs per repeated
+pass of a four-page table and little for one page, and caching M's MCV list
+matters only at large statistics targets. Both are left for later. A
+generic plan keeps the selectivity from P's contents at planning time: DML
+on a temporary table does not invalidate it.
 
 ## 5. Consistency
 
@@ -386,7 +399,7 @@ Known limits of the consistency:
 |---|---|---|
 | `pg_refjoinsel.clauselist` | on | use the detour (no effect if the patch failed) |
 | `pg_refjoinsel.multicolumn` | on | try the multi-column path |
-| `pg_refjoinsel.scan_max_pages` | 4 | read a probed side without a usable index if it has at most this many pages (0: never) |
+| `pg_refjoinsel.scan_max_pages` | 4 | read a probed side without a usable index if it has at most this many pages (0: never, at most 64) |
 | `pg_refjoinsel.scan_permanent` | off | read permanent tables too, not only temporary ones |
 
 `pg_refjoinsel_detour_status()` (SQL, after `CREATE EXTENSION`) returns

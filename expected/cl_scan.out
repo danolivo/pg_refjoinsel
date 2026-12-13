@@ -336,9 +336,9 @@ INSERT INTO tnull SELECT i FROM generate_series(1, 10) i;
 INSERT INTO tnull SELECT NULL FROM generate_series(1, 10);
 ANALYZE tnull;
 CALL trace('SELECT * FROM big b JOIN tnull t ON b.k = t.k');
-NOTICE:  pg_refjoinsel: big.k against a scan of tnull (1 pages, 20 rows, 10 values): looked up 40, found 10
+NOTICE:  pg_refjoinsel: big.k against a scan of tnull (1 pages, 20 rows, 10 values): looked up 10, found 10
 CALL trace('SELECT * FROM big b JOIN tnull t ON b.k = t.k WHERE t.k IS NOT NULL');
-NOTICE:  pg_refjoinsel: big.k against a scan of tnull (1 pages, 10 rows, 10 values): looked up 40, found 10
+NOTICE:  pg_refjoinsel: big.k against a scan of tnull (1 pages, 10 rows, 10 values): looked up 10, found 10
 SELECT chk('SELECT * FROM big b JOIN tnull t ON b.k = t.k', 1000) AS nulls,
        chk('SELECT * FROM big b JOIN tnull t ON b.k = t.k WHERE t.k IS NOT NULL', 1000) AS not_null;
  nulls | not_null 
@@ -758,7 +758,7 @@ INSERT INTO pflt VALUES ('0'), ('-0'), ('1');
 ALTER TABLE pflt ALTER x SET STATISTICS 0;
 ANALYZE pflt;
 CALL trace('SELECT * FROM big b JOIN pflt t ON b.kf = t.x');
-NOTICE:  pg_refjoinsel: big.kf against a scan of pflt (1 pages, 3 rows, 3 values): looked up 40, found 2
+NOTICE:  pg_refjoinsel: big.kf against a scan of pflt (1 pages, 3 rows, 3 values): looked up 2, found 2
 SELECT chk('SELECT * FROM big b JOIN pflt t ON b.kf = t.x', 300) AS signed_zeros,
        (SELECT count(*) FROM big b JOIN pflt t ON b.kf = t.x) AS actual;
  signed_zeros | actual 
@@ -813,7 +813,7 @@ SELECT chk('SELECT * FROM big b JOIN ptoast t ON b.kt = t.t', 4) AS out_of_line;
 (1 row)
 
 CALL trace('SELECT * FROM big b JOIN ptoast t ON b.kt = t.t WHERE t.t IN (''1'', ''2'')');
-NOTICE:  pg_refjoinsel: big.kt against a scan of ptoast (1 pages, 2 rows, 2 values): looked up 40, found 2
+NOTICE:  pg_refjoinsel: big.kt against a scan of ptoast (1 pages, 2 rows, 2 values): looked up 12, found 2
 SELECT chk('SELECT * FROM big b JOIN ptoast t ON b.kt = t.t WHERE t.t IN (''1'', ''2'')', 200) AS short_keys,
        (SELECT count(*) FROM big b JOIN ptoast t ON b.kt = t.t WHERE t.t IN ('1', '2')) AS actual;
  short_keys | actual 

@@ -1397,6 +1397,24 @@ rjs_value_passes(RjsValueTest *test, Datum value)
 	return true;				/* keep compiler quiet */
 }
 
+/* Free a list of RjsValueTest made by rjs_make_value_test */
+static void
+rjs_free_value_tests(List *tests)
+{
+	ListCell   *lc;
+
+	foreach(lc, tests)
+	{
+		RjsValueTest *test = (RjsValueTest *) lfirst(lc);
+
+		if (test->elems)
+			pfree(test->elems);
+		if (test->elemnulls)
+			pfree(test->elemnulls);
+	}
+	list_free_deep(tests);
+}
+
 /*
  * Apply the restriction clauses of the MCV side to its MCV values.
  *
@@ -1472,21 +1490,9 @@ rjs_apply_filter(PlannerInfo *root, RelOptInfo *relM, Var *varM,
 	}
 
 	if (keep_tests != NULL)
-	{
 		*keep_tests = tests;
-		return nout;
-	}
-
-	foreach(lc, tests)
-	{
-		RjsValueTest *test = (RjsValueTest *) lfirst(lc);
-
-		if (test->elems)
-			pfree(test->elems);
-		if (test->elemnulls)
-			pfree(test->elemnulls);
-	}
-	list_free_deep(tests);
+	else
+		rjs_free_value_tests(tests);
 
 	return nout;
 }
@@ -1808,7 +1814,7 @@ rjs_scan_find_p(RjsScanSet *set, uint32 h, Datum *values)
  * match are marked.  Returns -1 if none matches.
  */
 static double
-rjs_scan_match_m(RjsScanSet *set, uint32 h, Datum *values)
+rjs_scan_match_m(RjsScanSet *set, uint32 h, Datum *values, int *nnew)
 {
 	double		count = -1.0;
 
@@ -1823,6 +1829,8 @@ rjs_scan_match_m(RjsScanSet *set, uint32 h, Datum *values)
 		if (same)
 		{
 			count = Max(count, 0.0) + e->count;
+			if (!e->matched)
+				(*nnew)++;
 			e->matched = true;
 		}
 	}
@@ -2073,11 +2081,16 @@ typedef struct RjsScanResult
  *
  * 'divisor' cancels the conditions of M on the join columns, which the
  * planner applies to M's row count itself.
+ *
+ * If the MCV values are distinct under the operators ('mdistinct'), the
+ * lookups stop once every combination of P has been found: the remaining
+ * values cannot match anything.  That is the usual case of a small table
+ * holding frequent keys of a large one.
  */
 static bool
 rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 					 Oid *opsP, Oid *colls, int k,
-					 Datum *mvalues, float4 *mfreqs, int nm,
+					 Datum *mvalues, float4 *mfreqs, int nm, bool mdistinct,
 					 List **mtests, double ftail, double ndtail,
 					 Selectivity divisor,
 					 Selectivity *selec, RjsScanResult *res,
@@ -2116,7 +2129,8 @@ rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 		goto done;
 	}
 
-	for (int j = 0; j < nm; j++)
+	for (int j = 0, nentries_matched = 0;
+		 j < nm && !(mdistinct && nentries_matched >= set.nentries); j++)
 	{
 		double		count;
 
@@ -2124,7 +2138,7 @@ rjs_scan_selectivity(PlannerInfo *root, RelOptInfo *relP, Var **varsP,
 		res->nlooked++;
 		count = rjs_scan_match_m(&set,
 								 rjs_scan_hash(&set, set.hashM, &mvalues[j * k]),
-								 &mvalues[j * k]);
+								 &mvalues[j * k], &nentries_matched);
 		if (count < 0.0)
 			continue;
 		res->nfound++;
@@ -2376,7 +2390,7 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 			mass += pfreqs[i];
 		if (varP->vartype != varM->vartype)
 		{
-			list_free(mtests);
+			rjs_free_value_tests(mtests);
 			mtests = NIL;
 		}
 
@@ -2407,11 +2421,11 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 
 		applied = rjs_scan_selectivity(root, vardataP->rel, &varP, &opnoP,
 									   &collation, 1,
-									   pvalues, pfreqs, npass,
+									   pvalues, pfreqs, npass, true,
 									   &mtests, ftail, ndtail,
 									   filter.have_same ? filter.same_sel : 1.0,
 									   selec, &sres, &reason);
-		list_free(mtests);
+		rjs_free_value_tests(mtests);
 		if (applied && rjs_trace)
 		{
 			Oid			relM = planner_rt_fetch(varM->varno, root)->relid;
@@ -3565,6 +3579,7 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 
 		if (!rjs_scan_selectivity(root, relP, varsP, opsP, colls, k,
 								  pvalues, pfreqs, nout,
+								  bms_num_members(stat->keys) == k,
 								  mtests, ftail, ndtail,
 								  tested != NIL ? same_sel : 1.0,
 								  &res->selec, &sres, reason))
@@ -4205,7 +4220,7 @@ _PG_init(void)
 							"Zero disables reading.",
 							&rjs_scan_max_pages,
 							4,
-							0, 1024,
+							0, 64,
 							PGC_USERSET,
 							0,
 							NULL, NULL, NULL);

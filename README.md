@@ -217,7 +217,7 @@ postmaster, inherited by every backend), `session_preload_libraries` or
 |---|---|---|
 | `pg_refjoinsel.clauselist` | `on` | Use the clause-list interception. |
 | `pg_refjoinsel.multicolumn` | `on` | Try the multi-column path for groups of clauses. |
-| `pg_refjoinsel.scan_max_pages` | `4` | Largest probed table, in pages, that is read instead when it has no usable index. `0` disables reading. |
+| `pg_refjoinsel.scan_max_pages` | `4` | Largest probed table, in pages (at most 64), that is read instead when it has no usable index. `0` disables reading. |
 | `pg_refjoinsel.scan_permanent` | `off` | Also read permanent tables, not only temporary ones. |
 
 **This is a prototype for test systems.** It rewrites machine code of the
