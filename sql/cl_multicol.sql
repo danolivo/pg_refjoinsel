@@ -455,15 +455,13 @@ SELECT chk('SELECT * FROM m JOIN p_n ON m.a = p_n.x AND m.b = p_n.y', 415) AS nu
 -- p_s (200 rows): (1, 1) 20 rows, (3, 3) 20, (2, 999), (999, 4), tail
 -- (1000 + g, 1000 + g), g = 1 .. 158; statistics (mcv, ndistinct) with 2
 -- items, (1, 1) 0.1 and (3, 3) 0.1; nd = 162.  m gets an index on (a, b).
--- Both orientations apply; the one whose MCV list covers more of its
--- table wins: m (0.7) over p_s (0.2), whatever the order in FROM.
---   M = m, P = p_s: nd_P = 162, probed 4, found 2
---   ndM_rest 300, ndP_rest 160, F = 0.4 + 0.3 * 160/300 = 0.56
---   1000 * 200 * 0.56 / 162 = 691.4
--- (M = p_s would give 200 * 1000 / 304 = 657.9.)
--- The join returns 300 * 20 + 100 * 20 + 158 = 8158: neither orientation
--- sees the frequencies of the other side (eqjoinsel would match the two
--- lists).
+-- The multi-column formula takes the probed side to be uniform, which a
+-- side with MCV statistics of its own is not (probing m's list against
+-- p_s gave 691 against an actual 8158).  So each orientation is declined
+-- ("MCV statistics on both sides"), the per-column path declines too (MCV
+-- lists on both sides), and the core estimate stands: 346 in both orders,
+-- the same as with clauselist = off.
+-- The join returns 300 * 20 + 100 * 20 + 158 = 8158.
 --
 CREATE TABLE p_s (x int, y int) WITH (autovacuum_enabled = off);
 INSERT INTO p_s SELECT 1, 1 FROM generate_series(1, 20);
@@ -479,8 +477,8 @@ SELECT most_common_vals, most_common_freqs, n_distinct
   FROM pg_stats_ext WHERE statistics_schemaname = 'rjs' AND statistics_name = 's_p_s';
 CALL trace('SELECT * FROM m JOIN p_s ON m.a = p_s.x AND m.b = p_s.y');
 CALL trace('SELECT * FROM p_s JOIN m ON m.a = p_s.x AND m.b = p_s.y');
-SELECT chk('SELECT * FROM m JOIN p_s ON m.a = p_s.x AND m.b = p_s.y', 691) AS m_first,
-       chk('SELECT * FROM p_s JOIN m ON m.a = p_s.x AND m.b = p_s.y', 691) AS p_s_first,
+SELECT chk('SELECT * FROM m JOIN p_s ON m.a = p_s.x AND m.b = p_s.y', 346) AS m_first,
+       chk('SELECT * FROM p_s JOIN m ON m.a = p_s.x AND m.b = p_s.y', 346) AS p_s_first,
        (SELECT count(*) FROM m JOIN p_s ON m.a = p_s.x AND m.b = p_s.y) AS actual;
 SET pg_refjoinsel.clauselist = off;
 SELECT est('SELECT * FROM m JOIN p_s ON m.a = p_s.x AND m.b = p_s.y') AS core;

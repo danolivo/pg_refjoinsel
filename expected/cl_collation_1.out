@@ -1,0 +1,16 @@
+--
+-- cl_collation: non-deterministic collations and the clause-list detour.
+-- Two different strings may be equal under such a collation, so looking
+-- the MCV items up one by one and adding their frequencies would be wrong:
+-- neither the multi-column nor the per-column path may apply.
+--
+-- ICU is needed; it runs in a UTF8 database of its own, as collation.sql.
+-- Without ICU the test is skipped: this expected output is that of a build
+-- without ICU; a build with ICU needs an alternative output.
+--
+-- (The collation "unicode" has provider 'i' even in a build without ICU;
+-- the collations imported from ICU by initdb are named *-x-icu.)
+SELECT count(*) > 0 AS have_icu FROM pg_collation WHERE collname LIKE '%-x-icu' \gset
+\if :have_icu
+\else
+\quit

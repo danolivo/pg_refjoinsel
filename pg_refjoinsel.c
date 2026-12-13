@@ -54,6 +54,7 @@
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/plancat.h"
+#include "optimizer/restrictinfo.h"
 #include "optimizer/paths.h"
 #include "parser/parsetree.h"
 #include "statistics/statistics.h"
@@ -2306,6 +2307,53 @@ rjs_choose_group_index(PlannerInfo *root, RelOptInfo *relP, Node **nodesP,
 	return have_plan;
 }
 
+/* Does 'rel' have an MCV statistics object covering all of 'vars'? */
+static bool
+rjs_rel_has_mcv_stats(RelOptInfo *rel, bool inh, Var **vars, int k)
+{
+	ListCell   *lc;
+
+	foreach(lc, rel->statlist)
+	{
+		StatisticExtInfo *info = (StatisticExtInfo *) lfirst(lc);
+		bool		covers = true;
+
+		if (info->kind != STATS_EXT_MCV || info->inherit != inh)
+			continue;
+		for (int i = 0; i < k && covers; i++)
+			covers = bms_is_member(vars[i]->varattno, info->keys);
+		if (covers)
+			return true;
+	}
+	return false;
+}
+
+/* Does a unique index of 'rel' have all its key columns among 'vars'? */
+static bool
+rjs_has_unique_index(RelOptInfo *rel, Var **vars, int k)
+{
+	ListCell   *lc;
+
+	foreach(lc, rel->indexlist)
+	{
+		IndexOptInfo *index = (IndexOptInfo *) lfirst(lc);
+		bool		inside = index->unique && index->indpred == NIL &&
+			index->nkeycolumns > 0;
+
+		for (int j = 0; j < index->nkeycolumns && inside; j++)
+		{
+			bool		found = false;
+
+			for (int i = 0; i < k; i++)
+				found |= (vars[i]->varattno == index->indexkeys[j]);
+			inside = found;
+		}
+		if (inside)
+			return true;
+	}
+	return false;
+}
+
 /* Does an MCV item's value (possibly NULL) pass a test? */
 static bool
 rjs_item_passes(RjsValueTest *test, Datum value, bool isnull)
@@ -2342,6 +2390,7 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 {
 	Var		  **varsM = res->varsM;
 	Var		  **varsP = res->varsP;
+	double		nullfracM[RJS_MAX_GROUP];
 	Node	   *nodesP[RJS_MAX_GROUP];
 	Oid			opsP[RJS_MAX_GROUP];
 	Oid			colls[RJS_MAX_GROUP];
@@ -2510,6 +2559,20 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 		return false;
 	}
 
+	/*
+	 * The formula takes every combination of P to be equally frequent.  If
+	 * P has MCV statistics of its own on these columns, it is skewed there
+	 * (a self-join, a many-to-many join), and the estimate would be far too
+	 * low.  Leave it to the core, as main leaves a pair with MCV lists on
+	 * both sides to eqjoinsel().  A unique index makes P uniform anyway.
+	 */
+	if (rjs_rel_has_mcv_stats(relP, false, varsP, k) &&
+		!rjs_has_unique_index(relP, varsP, k))
+	{
+		*reason = "MCV statistics on both sides";
+		return false;
+	}
+
 	if (!rjs_joint_ndistinct(root, relM, rteM->inh, varsM, k, &ndM) ||
 		!rjs_joint_ndistinct(root, relP, false, varsP, k, &ndP))
 	{
@@ -2522,7 +2585,8 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 		VariableStatData vardata;
 
 		examine_variable(root, (Node *) varsM[i], 0, &vardata);
-		nullM *= 1.0 - rjs_nullfrac(&vardata);
+		nullfracM[i] = rjs_nullfrac(&vardata);
+		nullM *= 1.0 - nullfracM[i];
 		ReleaseVariableStats(vardata);
 		examine_variable(root, (Node *) varsP[i], 0, &vardata);
 		nullP *= 1.0 - rjs_nullfrac(&vardata);
@@ -2637,9 +2701,12 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 		 * The rows that pass the tests and have no NULL in a join column.
 		 * A test on a join column already rejects its NULLs (or accepts
 		 * only NULLs, which cannot join), so IS NOT NULL is added only for
-		 * the join columns without a test.
+		 * the join columns without a test, and only if they have NULLs.
+		 * Adding a clause cannot select more rows, whatever the estimator
+		 * says: the result is capped at same_sel.
 		 */
 		List	   *quals = list_copy(tested);
+		bool		added = false;
 
 		for (int i = 0; i < k; i++)
 		{
@@ -2648,8 +2715,9 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 
 			foreach(lc, tests)
 				has_test |= ((RjsItemTest *) lfirst(lc))->dim == dimM[i];
-			if (has_test)
+			if (has_test || nullfracM[i] <= 0.0)
 				continue;
+			added = true;
 
 			nt = makeNode(NullTest);
 
@@ -2657,9 +2725,13 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 			nt->nulltesttype = IS_NOT_NULL;
 			nt->argisrow = false;
 			nt->location = -1;
-			quals = lappend(quals, nt);
+			/* A RestrictInfo, so that extended statistics still apply */
+			quals = lappend(quals, make_simple_restrictinfo(root, (Expr *) nt));
 		}
-		notnull_sel = clauselist_selectivity(root, quals, 0, JOIN_INNER, NULL);
+		notnull_sel = added ?
+			Min(clauselist_selectivity(root, quals, 0, JOIN_INNER, NULL),
+				same_sel) :
+			same_sel;
 		avail = Min(notnull_sel, Max(avail - mass_excluded, 0.0));
 	}
 	avail = Max(avail, mass_passing);

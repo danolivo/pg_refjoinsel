@@ -108,8 +108,9 @@ its selectivity is 1.0 and the original is not called.
 Group G: clauses `M.a_i op_i P.b_i`, i = 1..k. Both orientations are
 tried. If both apply, the one whose MCV list measures the larger share of
 the rows that can reach the join (`mass_passing / avail`) wins. On an exact
-tie, typically a self-join through the same statistics object, the result
-is the geometric mean of the two selectivities. So the result does not
+tie the result is the geometric mean of the two selectivities. Self-joins
+through the same statistics object no longer get there: rule 6 below
+declines them. So the result does not
 depend on the order of the relations in the query.
 
 Requirements:
@@ -132,7 +133,15 @@ Requirements:
    equality strategy, and the collation matches. The prefix columns are not
    enumerated. Preference, as in `main`: the most constant-bound columns,
    then the lowest index OID.
-6. `nd_M` and `nd_P`, the joint numbers of distinct values of `a_*` and
+6. P is uniform on its group columns as far as we know. If P has MCV
+   statistics covering them, as in a self-join or a many-to-many join,
+   and no unique index has all its key columns among them, the
+   orientation is declined ("MCV statistics on both sides"). The formula
+   takes every combination of P to be equally frequent, and with a skewed
+   P it underestimated 20 to 50 times in the tests. If both orientations
+   are declined, the per-column path normally declines too (MCV lists on
+   both sides), and the core estimate stands, as in `main`.
+7. `nd_M` and `nd_P`, the joint numbers of distinct values of `a_*` and
    `b_*` over the whole table, are known. They come from, in this order:
    `rel->tuples * prod(1 - nullfrac)` over the key columns, if a unique,
    non-partial index has all its key columns among those columns (rows
@@ -189,8 +198,10 @@ nullM   = 1 - prod(1 - nullfrac(a_i))
 nullP   = 1 - prod(1 - nullfrac(b_i))
 avail   = 1 - nullM
 if tests exist:
-    notnull_sel = clauselist_selectivity(tested clauses + IS NOT NULL on each
-                                         group column that has no test)
+    notnull_sel = min(same_sel,
+                      clauselist_selectivity(tested clauses + IS NOT NULL, as
+                                             RestrictInfos, on each group column
+                                             that has no test and has NULLs))
     avail = min(notnull_sel, max(avail - mass_excluded, 0))
 avail   = max(avail, mass_passing)
 ndM'    = nd_M, scaled by rjs_subset_ndistinct(nd_M, tuplesM, nongroup_sel)
