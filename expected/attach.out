@@ -31,14 +31,15 @@ SELECT oprrest, oprjoin FROM pg_operator WHERE oid = '=(bytea,bytea)'::regoperat
 SELECT proname, pg_get_function_arguments(oid) AS arguments, prosecdef,
        has_function_privilege('public', oid, 'EXECUTE') AS public_execute
   FROM pg_proc WHERE proname LIKE 'pg\_refjoinsel\_%' ORDER BY proname;
-         proname          |                      arguments                      | prosecdef | public_execute 
---------------------------+-----------------------------------------------------+-----------+----------------
- pg_refjoinsel_attach     | op regoperator, with_restrict boolean DEFAULT false | f         | f
- pg_refjoinsel_detach     | op regoperator                                      | f         | f
- pg_refjoinsel_detach_all |                                                     | f         | f
- pg_refjoinsel_join       | internal, oid, internal, smallint, internal         | f         | t
- pg_refjoinsel_restrict   | internal, oid, internal, integer                    | f         | t
-(5 rows)
+           proname           |                                                    arguments                                                     | prosecdef | public_execute 
+-----------------------------+------------------------------------------------------------------------------------------------------------------+-----------+----------------
+ pg_refjoinsel_attach        | op regoperator, with_restrict boolean DEFAULT false                                                              | f         | f
+ pg_refjoinsel_detach        | op regoperator                                                                                                   | f         | f
+ pg_refjoinsel_detach_all    |                                                                                                                  | f         | f
+ pg_refjoinsel_detour_status | OUT installed boolean, OUT failure text, OUT calls bigint, OUT lists bigint, OUT groups bigint, OUT pairs bigint | f         | t
+ pg_refjoinsel_join          | internal, oid, internal, smallint, internal                                                                      | f         | t
+ pg_refjoinsel_restrict      | internal, oid, internal, integer                                                                                 | f         | t
+(6 rows)
 
 -- Detaching an operator that is not attached does nothing
 SELECT pg_refjoinsel_detach('=(bytea,bytea)');

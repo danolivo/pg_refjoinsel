@@ -161,17 +161,26 @@ rjs_insn_length(const uint8 *p)
 			m = rjs_modrm_length(p);
 			return m < 0 ? -1 : (p - start) + m;
 
-			/* group 1 with imm8, mov r/m8 imm8 */
+			/* group 1 with imm8 */
 		case 0x83:
-		case 0xc6:
 			m = rjs_modrm_length(p);
 			return m < 0 ? -1 : (p - start) + m + 1;
 
-			/* group 1 with imm32, mov r/m imm32 */
+			/* group 1 with imm32 */
 		case 0x81:
-		case 0xc7:
 			m = rjs_modrm_length(p);
 			return m < 0 ? -1 : (p - start) + m + 4;
+
+			/*
+			 * mov r/m, imm8/imm32: only with ModRM.reg = 0.  Other values
+			 * encode XABORT/XBEGIN, and XBEGIN is a relative branch.
+			 */
+		case 0xc6:
+		case 0xc7:
+			if (((p[0] >> 3) & 7) != 0)
+				return -1;
+			m = rjs_modrm_length(p);
+			return m < 0 ? -1 : (p - start) + m + (op == 0xc6 ? 1 : 4);
 
 		case 0x0f:
 			op = *p++;
@@ -231,7 +240,7 @@ rjs_detour_install(rjs_clauselist_fn detour, const char **reason)
 		target = (uint8 *) &clauselist_selectivity_ext;
 
 	/* Somebody else has already patched it: we will not stack on that */
-	if (target[0] == 0xff && target[1] == 0x25)
+	if ((target[0] == 0xff && target[1] == 0x25) || target[0] == 0xe9)
 	{
 		*reason = "the function is already redirected by another module";
 		return false;
