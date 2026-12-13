@@ -106,10 +106,11 @@ its selectivity is 1.0 and the original is not called.
 ## 4. Multi-column path
 
 Group G: clauses `M.a_i op_i P.b_i`, i = 1..k. Both orientations are
-tried. If both apply, the one whose MCV list covers more of its relation
-(the sum of the item frequencies) wins; on a tie, M is the table with the
-lower OID. So the result does not depend on the order of the relations in
-the query.
+tried. If both apply, the one whose MCV list measures the larger share of
+the rows that can reach the join (`mass_passing / avail`) wins. On an exact
+tie, typically a self-join through the same statistics object, the result
+is the geometric mean of the two selectivities. So the result does not
+depend on the order of the relations in the query.
 
 Requirements:
 
@@ -133,8 +134,10 @@ Requirements:
    then the lowest index OID.
 6. `nd_M` and `nd_P`, the joint numbers of distinct values of `a_*` and
    `b_*` over the whole table, are known. They come from, in this order:
-   `rel->tuples` if a unique, non-partial index has all its key columns
-   among those columns; the item of ndistinct statistics whose attribute
+   `rel->tuples * prod(1 - nullfrac)` over the key columns, if a unique,
+   non-partial index has all its key columns among those columns (rows
+   with a NULL key are not one of the values; not used for inheritance
+   parents); the item of ndistinct statistics whose attribute
    set equals those columns, if any (it wins over per-column defaults);
    otherwise the product of
    the per-column `get_variable_numdistinct()` values, clamped to
@@ -157,9 +160,10 @@ path, with its own per-column MCV list, is better.
 first. Items are taken in order. Up to `RJS_FILTER_FACTOR * max_probes`
 items are examined, and up to `max_probes` items are probed.
 
-* An item with NULL in some group column cannot match: `nexcluded++`. Its
-  mass is already outside `avail` through `nullM`, so it is not added to
-  `mass_excluded`. This is checked before the tests.
+* An item with NULL in some group column cannot match. It is skipped before
+  the tests: its mass is already outside `avail`, and NULL is not one of the
+  `nd_M` values, so it counts neither in `mass_excluded` nor in
+  `nexcluded`.
 * An item that fails a test: `mass_excluded += freq`. `nexcluded++` only if
   a test on a group column failed, because values excluded by non-group
   tests are accounted for by scaling `ndM`.
@@ -183,7 +187,11 @@ with joint quantities:
 ```
 nullM   = 1 - prod(1 - nullfrac(a_i))
 nullP   = 1 - prod(1 - nullfrac(b_i))
-avail   = 1 - nullM;  if tests exist: avail = min(same_sel, max(avail - mass_excluded, 0))
+avail   = 1 - nullM
+if tests exist:
+    notnull_sel = clauselist_selectivity(tested clauses + IS NOT NULL on each
+                                         group column that has no test)
+    avail = min(notnull_sel, max(avail - mass_excluded, 0))
 avail   = max(avail, mass_passing)
 ndM'    = nd_M, scaled by rjs_subset_ndistinct(nd_M, tuplesM, nongroup_sel)
           if tests on non-group columns exist (nongroup_sel = their selectivity)
@@ -193,7 +201,10 @@ selec   = rjs_compute_selectivity(probe, minfreq, ndM', avail,
                                   divisor = (tests ? same_sel : 1))
 ```
 
-`minfreq` is the frequency of the rarest item of the list, as in `main`. The tail rules
+`minfreq` is the frequency of the rarest item of the list, as in `main`.
+The result is clamped at `(1 - nullP) / ndP_c`, the value it would have if
+every row of M had a partner. `avail` can be raised to the MCV mass, which
+may exceed the planner's estimate of M. The tail rules
 (containment, or extrapolation when `pg_refjoinsel.tail = extrapolate`) and
 the floor are the same as in `main`.
 
