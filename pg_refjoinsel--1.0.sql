@@ -18,9 +18,6 @@ RETURNS double precision
 AS 'MODULE_PATHNAME'
 LANGUAGE C STABLE STRICT;
 
---
--- Operators currently attached in this database.
---
 -- State of the clause-list detour in the current backend (branch master)
 CREATE FUNCTION pg_refjoinsel_detour_status(OUT installed boolean,
                                             OUT failure text,
@@ -32,6 +29,9 @@ RETURNS record
 AS 'MODULE_PATHNAME'
 LANGUAGE C VOLATILE PARALLEL RESTRICTED;
 
+--
+-- Operators currently attached in this database.
+--
 CREATE VIEW pg_refjoinsel_operators AS
 SELECT p.oid::regoperator AS operator,
        p.oprjoin = '@extschema@.pg_refjoinsel_join(internal,oid,internal,smallint,internal)'::regprocedure AS join_estimator,

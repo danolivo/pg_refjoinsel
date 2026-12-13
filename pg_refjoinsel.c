@@ -49,6 +49,7 @@
 #include "lib/ilist.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "port/pg_bitutils.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/pathnodes.h"
 #include "optimizer/optimizer.h"
@@ -2015,6 +2016,32 @@ rjs_candidate(PlannerInfo *root, Node *clause, int varRelid, RjsCand *cand)
 		((int) lvar->varno == varRelid) == ((int) rvar->varno == varRelid))
 		return false;
 
+	/*
+	 * A partition (or inheritance child) against a relation that is not one:
+	 * the parameterized scan of the child would be refined while the size of
+	 * the join with its parent, which is not probeable, is not.  Leave both
+	 * to the core.  A partitionwise join pairs children with children.
+	 */
+	if ((find_base_rel(root, lvar->varno)->reloptkind == RELOPT_OTHER_MEMBER_REL) !=
+		(find_base_rel(root, rvar->varno)->reloptkind == RELOPT_OTHER_MEMBER_REL))
+		return false;
+
+	/*
+	 * Replace only the standard join estimator (or our own): an operator with
+	 * an estimator of its own knows something we do not.
+	 */
+	{
+		RegProcedure oprjoin = get_oprjoin(op->opno);
+
+		if (oprjoin != F_EQJOINSEL)
+		{
+			char	   *fname = OidIsValid(oprjoin) ? get_func_name(oprjoin) : NULL;
+
+			if (fname == NULL || strcmp(fname, "pg_refjoinsel_join") != 0)
+				return false;
+		}
+	}
+
 	if (rjs_crosses_semijoin(root, left, right))
 		return false;
 
@@ -2109,6 +2136,9 @@ rjs_trace_group(PlannerInfo *root, Var **varsA, Var **varsB, int k,
  * rows.  Returns false if some per-column number of that product is a
  * default.
  */
+/* Set when rjs_joint_ndistinct falls back to the product of the columns */
+static bool rjs_nd_from_product = false;
+
 static bool
 rjs_joint_ndistinct(PlannerInfo *root, RelOptInfo *rel, bool inh,
 					Var **vars, int k, double *result)
@@ -2203,6 +2233,8 @@ rjs_joint_ndistinct(PlannerInfo *root, RelOptInfo *rel, bool inh,
 	if (rel->tuples > 0)
 		nd = Min(nd, rel->tuples);
 	*result = Max(nd, 1.0);
+	if (k >= 2)
+		rjs_nd_from_product = true;
 	return true;
 }
 
@@ -2392,6 +2424,7 @@ typedef struct RjsGroupResult
 	int			nfound;
 	double		ndM;
 	double		ndP;
+	bool		ndM_product;	/* ndM is the product of per-column numbers */
 	Var		   *varsM[RJS_MAX_GROUP];
 	Var		   *varsP[RJS_MAX_GROUP];
 } RjsGroupResult;
@@ -2558,19 +2591,6 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 		return false;
 	}
 
-	/*
-	 * The part of M that passes the tests, estimated as the planner
-	 * estimates M's own rows: over the list of clauses, which lets it use
-	 * the extended statistics on correlated columns.  (We are inside the
-	 * detour, so this goes straight to the original.)  The divisor below
-	 * then cancels what the planner applies to M.
-	 */
-	if (tested != NIL)
-		same_sel = clauselist_selectivity(root, tested, 0, JOIN_INNER, NULL);
-	if (tested_nongroup != NIL)
-		nongroup_sel = clauselist_selectivity(root, tested_nongroup, 0,
-											  JOIN_INNER, NULL);
-
 	if (!rjs_choose_group_index(root, relP, nodesP, opsP, colls, k, &plan))
 	{
 		*reason = "no index covers the columns of the probed side";
@@ -2595,12 +2615,31 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 		return false;
 	}
 
-	if (!rjs_joint_ndistinct(root, relM, rteM->inh, varsM, k, &ndM) ||
-		!rjs_joint_ndistinct(root, relP, false, varsP, k, &ndP))
+	rjs_nd_from_product = false;
+	if (!rjs_joint_ndistinct(root, relM, rteM->inh, varsM, k, &ndM))
 	{
 		*reason = "number of distinct values is unknown";
 		return false;
 	}
+	res->ndM_product = rjs_nd_from_product;
+	if (!rjs_joint_ndistinct(root, relP, false, varsP, k, &ndP))
+	{
+		*reason = "number of distinct values is unknown";
+		return false;
+	}
+
+	/*
+	 * The part of M that passes the tests, estimated as the planner
+	 * estimates M's own rows: over the list of clauses, which lets it use
+	 * the extended statistics on correlated columns.  (We are inside the
+	 * detour, so this goes straight to the original.)  The divisor below
+	 * then cancels what the planner applies to M.
+	 */
+	if (tested != NIL)
+		same_sel = clauselist_selectivity(root, tested, 0, JOIN_INNER, NULL);
+	if (tested_nongroup != NIL)
+		nongroup_sel = clauselist_selectivity(root, tested_nongroup, 0,
+											  JOIN_INNER, NULL);
 
 	for (int i = 0; i < k; i++)
 	{
@@ -2671,8 +2710,14 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 		}
 		mass_passing += item->frequency;
 
-		/* Items that differ only in other columns are one value for us */
-		for (int j = 0; j < nout && !merged; j++)
+		CHECK_FOR_INTERRUPTS();
+
+		/*
+		 * Items that differ only in other columns are one value for us.  If
+		 * the statistics object has no other columns, the items are distinct
+		 * combinations already.
+		 */
+		for (int j = 0; j < nout && !merged && bms_num_members(stat->keys) > k; j++)
 		{
 			bool		same = true;
 
@@ -2686,8 +2731,15 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 				merged = true;
 			}
 		}
-		if (merged || nout >= rjs_max_probes)
+		if (merged)
 			continue;
+		if (nout >= rjs_max_probes)
+		{
+			/* Only merging is left to do, and there is nothing to merge */
+			if (bms_num_members(stat->keys) <= k)
+				break;
+			continue;
+		}
 
 		for (int i = 0; i < k; i++)
 			pvalues[nout * k + i] = item->values[dimM[i]];
@@ -2877,10 +2929,11 @@ rjs_group_compute(PlannerInfo *root, RjsCand *cands, int k,
 			char		buf[512];
 
 			snprintf(buf, sizeof(buf),
-					 "statistics %s, index %s: probed %d, found %d, ndistinct %.0f / %.0f",
+					 "statistics %s, index %s: probed %d, found %d, ndistinct %.0f%s / %.0f",
 					 rjs_stat_name(best->statoid),
 					 get_rel_name(best->indexoid),
-					 best->nprobed, best->nfound, best->ndM, best->ndP);
+					 best->nprobed, best->nfound, best->ndM,
+					 best->ndM_product ? " (product)" : "", best->ndP);
 			rjs_trace_group(root, best->varsM, best->varsP, k, buf);
 		}
 		return true;
@@ -2954,6 +3007,82 @@ rjs_group_selectivity(PlannerInfo *root, RjsCand *cands, int k,
 }
 
 /*
+ * Try the multi-column path for subsets of a group: for every MCV
+ * statistics object of either relation, the clauses whose column on that
+ * side it covers.  Larger subsets first; the first that applies wins and
+ * its clauses are marked consumed.
+ */
+static bool
+rjs_subgroup_selectivity(PlannerInfo *root, RjsCand *cands, int k,
+						 Selectivity *selec)
+{
+	uint32		masks[2 * 64];
+	int			nmasks = 0;
+	uint32		full = (1U << k) - 1;
+
+	for (int side = 0; side < 2; side++)
+	{
+		Index		varno = side == 0 ? cands[0].var1->varno : cands[0].var2->varno;
+		RelOptInfo *rel = find_base_rel(root, varno);
+		bool		inh = planner_rt_fetch(varno, root)->inh;
+		ListCell   *lc;
+
+		foreach(lc, rel->statlist)
+		{
+			StatisticExtInfo *info = (StatisticExtInfo *) lfirst(lc);
+			uint32		mask = 0;
+			bool		dup = false;
+
+			if (info->kind != STATS_EXT_MCV || info->inherit != inh)
+				continue;
+			for (int i = 0; i < k; i++)
+			{
+				Var		   *var = side == 0 ? cands[i].var1 : cands[i].var2;
+
+				if (bms_is_member(var->varattno, info->keys))
+					mask |= 1U << i;
+			}
+			if (mask == 0 || mask == full)
+				continue;
+			for (int m = 0; m < nmasks && !dup; m++)
+				dup = (masks[m] == mask);
+			if (!dup && nmasks < lengthof(masks))
+				masks[nmasks++] = mask;
+		}
+	}
+
+	/* Largest subsets first */
+	for (int a = 0; a < nmasks; a++)
+		for (int b = a + 1; b < nmasks; b++)
+			if (pg_popcount32(masks[b]) > pg_popcount32(masks[a]))
+			{
+				uint32		t = masks[a];
+
+				masks[a] = masks[b];
+				masks[b] = t;
+			}
+
+	for (int m = 0; m < nmasks; m++)
+	{
+		RjsCand		sub[RJS_MAX_GROUP];
+		int			n = 0;
+
+		for (int i = 0; i < k; i++)
+			if (masks[m] & (1U << i))
+				sub[n++] = cands[i];
+
+		if (rjs_group_selectivity(root, sub, n, selec))
+		{
+			for (int i = 0; i < k; i++)
+				if (masks[m] & (1U << i))
+					cands[i].consumed = true;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
  * Estimate the candidate clauses: group by pair of relations, try the
  * multi-column path for each group, else each clause on its own.  Marks
  * the clauses estimated here and returns the product of their
@@ -2989,8 +3118,23 @@ rjs_estimate_candidates(PlannerInfo *root, RjsCand *cands, int ncands)
 		}
 		else
 		{
+			/*
+			 * Not the whole group: maybe the part of it that MCV statistics
+			 * of one side cover (a composite reference joined together with
+			 * a column that is not in the statistics, a data separator for
+			 * example).  The rest goes clause by clause.
+			 */
+			if (rjs_multicolumn && k > 1 && k <= RJS_MAX_GROUP &&
+				rjs_subgroup_selectivity(root, &cands[i], k, &sel))
+			{
+				s *= sel;
+				rjs_detour_groups++;
+			}
+
 			for (int c = i; c < j; c++)
 			{
+				if (cands[c].consumed)
+					continue;
 				if (rjs_pair_selectivity(root, cands[c].opno,
 										 cands[c].collation,
 										 cands[c].node1, cands[c].node2,

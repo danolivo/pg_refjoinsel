@@ -115,7 +115,7 @@ SET pg_refjoinsel.clauselist = on;
 --   1000 * 200 * F / 200 = 459.6
 --
 CALL trace('SELECT * FROM m JOIN p ON m.a = p.x AND m.b = p.y');
-NOTICE:  pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, index p_xy: probed 4, found 2, ndistinct 1000 / 200
+NOTICE:  pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, index p_xy: probed 4, found 2, ndistinct 1000 (product) / 200
 SELECT chk('SELECT * FROM m JOIN p ON m.a = p.x AND m.b = p.y', 460) AS mcv_only;
  mcv_only 
 ----------
@@ -134,7 +134,7 @@ SELECT chk('SELECT * FROM m JOIN p ON p.y = m.b AND p.x = m.a', 460) AS swapped_
 (1 row)
 
 CALL trace('SELECT * FROM p JOIN m ON m.a = p.x AND m.b = p.y');
-NOTICE:  pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, index p_xy: probed 4, found 2, ndistinct 1000 / 200
+NOTICE:  pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, index p_xy: probed 4, found 2, ndistinct 1000 (product) / 200
 --
 -- With ndistinct statistics on exactly (a, b): nd_M = 304.
 --   ndM_rest = 304 - 4 = 300, ndP_rest = 198, match = 0.66
@@ -331,7 +331,7 @@ SELECT most_common_vals, most_common_freqs
 (1 row)
 
 CALL trace('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y');
-NOTICE:  pg_refjoinsel: group m3(a, b) = p(x, y): statistics s_m3, index p_xy: probed 4, found 2, ndistinct 1000 / 200
+NOTICE:  pg_refjoinsel: group m3(a, b) = p(x, y): statistics s_m3, index p_xy: probed 4, found 2, ndistinct 1000 (product) / 200
 SELECT chk('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y', 460) AS merged,
        (SELECT count(*) FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y) AS actual;
  merged | actual 
@@ -347,7 +347,7 @@ SELECT chk('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y', 460) AS merge
 --   -> 399.7
 SET pg_refjoinsel.max_probes = 2;
 CALL trace('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y');
-NOTICE:  pg_refjoinsel: group m3(a, b) = p(x, y): statistics s_m3, index p_xy: probed 2, found 1, ndistinct 1000 / 200
+NOTICE:  pg_refjoinsel: group m3(a, b) = p(x, y): statistics s_m3, index p_xy: probed 2, found 1, ndistinct 1000 (product) / 200
 SELECT chk('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y', 400) AS merged_2;
  merged_2 
 ----------
@@ -362,7 +362,7 @@ RESET pg_refjoinsel.max_probes;
 --   ndM' = 1000 * (1 - 0.85 ^ 1) = 150 (does not matter here)
 --   selec = 0.15 / 200 / 0.15; 150 * 200 * selec = 150, which is exact
 CALL trace('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y WHERE m3.c = 1');
-NOTICE:  pg_refjoinsel: group m3(a, b) = p(x, y): statistics s_m3, index p_xy: probed 1, found 1, ndistinct 150 / 200
+NOTICE:  pg_refjoinsel: group m3(a, b) = p(x, y): statistics s_m3, index p_xy: probed 1, found 1, ndistinct 150 (product) / 200
 SELECT chk('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y WHERE m3.c = 1', 150) AS non_group_test,
        (SELECT count(*) FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y WHERE m3.c = 1) AS actual;
  non_group_test | actual 
@@ -687,7 +687,7 @@ CREATE STATISTICS s_m3_ab (mcv) ON a, b FROM m3;
 ALTER STATISTICS s_m3_ab SET STATISTICS 4;
 ANALYZE m3;
 CALL trace('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y');
-NOTICE:  pg_refjoinsel: group m3(a, b) = p(x, y): statistics s_m3_ab, index p_xy: probed 4, found 2, ndistinct 1000 / 200
+NOTICE:  pg_refjoinsel: group m3(a, b) = p(x, y): statistics s_m3_ab, index p_xy: probed 4, found 2, ndistinct 1000 (product) / 200
 SELECT chk('SELECT * FROM m3 JOIN p ON m3.a = p.x AND m3.b = p.y', 460) AS fewest_keys;
  fewest_keys 
 -------------

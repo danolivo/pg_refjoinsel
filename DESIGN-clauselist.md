@@ -43,7 +43,22 @@ the list to the original function.
 
 Loading: `shared_preload_libraries` (patched once in the postmaster,
 inherited by `fork()`), `session_preload_libraries`, or `LOAD`. The detour
-needs no `CREATE EXTENSION` and no `ALTER OPERATOR`.
+needs no `CREATE EXTENSION` and no `ALTER OPERATOR`. Prefer
+`shared_preload_libraries`. When the library is loaded lazily, during the
+planning of the first query that uses an attached operator, that query is
+planned with a mix of core and detour estimates. For an A/B comparison,
+preload the library on both sides and set `pg_refjoinsel.clauselist = off`
+for the baseline.
+
+**Never put a breakpoint or a uprobe on `clauselist_selectivity_ext()`
+while the patch is in place**: no gdb `break`, no `perf probe`, no
+bpftrace. The jump reads its target address as data from the patched
+bytes. An `int3` written into them sends it to a garbage address; a uprobe
+single-steps the original first instruction from the file and then runs
+into the middle of the jump. Every backend crashes or corrupts memory; this
+was reproduced with gdb. Probe `rjs_clauselist_detour()` instead. If a
+probe is already there when the library loads (`0xCC` at the entry), the
+module refuses to patch.
 
 ## 3. The detour
 
@@ -70,7 +85,9 @@ these holds:
   stay cheap.
 
 **Candidate clause.** A `RestrictInfo`, not pseudoconstant, not marked
-redundant (`norm_selec > 1`), with `mergeopfamilies != NIL`, whose clause is
+redundant (`norm_selec > 1`), with `mergeopfamilies != NIL`, whose operator
+has `eqjoinsel` (or our own `pg_refjoinsel_join`) as its join estimator, whose
+clause is
 a binary `OpExpr` with plain Vars on both sides (`rjs_plain_var`, which
 allows a binary-compatible `RelabelType`), from two different base relations
 of this query level. The operator must have a btree equality strategy in
@@ -83,6 +100,10 @@ some opfamily, which is checked through `op_mergejoinable()` or
   belong to `varRelid` and the other to a different relation. Otherwise the
   clause is not a candidate.
 * With `varRelid == 0` (join size), any two different base relations.
+* Both relations are partitions or inheritance children (partitionwise
+  join), or neither is. A child joined to a parent is declined. Otherwise the
+  parameterized scan of the child would be refined, once per child, while
+  the size of the join with the parent, which is not probeable, would not.
 
 **Grouping.** Candidates are grouped by the unordered pair of relations
 `{r1, r2}`, in canonical order with the lower varno first. Each group is
@@ -97,7 +118,11 @@ its selectivity is 1.0 and the original is not called.
 1. **Multi-column path** (`pg_refjoinsel.multicolumn = on`). It is tried
    first if the group has at least 2 clauses, or 1 clause and a usable test
    on another column of the statistics object (see below). If it applies,
-   all clauses of the group are consumed.
+   all clauses of the group are consumed. If not, it is tried on the subsets
+   of the group that one MCV statistics object of either side covers,
+   largest first (a composite reference joined together with a data
+   separator, for example). The first subset that applies is consumed, and
+   the rest of the group goes on to step 2.
 2. **Per-column path.** Otherwise each clause of the group goes through the
    existing `rjs_pair_selectivity()`, with the same cache and the same rules
    as the operator estimators. A refined clause is consumed. A declined
@@ -251,9 +276,12 @@ Known limits of the consistency:
   through the detour.
 * `approx_tuple_count()` (hash and merge join costing) and `orclauses.c`
   call `clause_selectivity()` per clause and never reach the detour.
-* A group with a column outside every MCV statistics object goes to the
-  per-column path as a whole. There is no multi-column estimate for the
-  covered part.
+* Probing in planning reads pages: index descents and, without an all-visible
+  map, heap pages; on a primary it can set LP_DEAD bits and prune, as
+  `get_actual_variable_endpoint()` can. Nothing is cached across queries.
+* The MCV list of a statistics object is deserialized for every group that
+  needs it, and the core deserializes it again for its own estimates. Long
+  lists make planning more expensive.
 
 ## 6. GUCs
 
@@ -275,7 +303,10 @@ pg_refjoinsel: group m(a, b) = p(x, y): statistics s_m, index p_xy: probed N, fo
 pg_refjoinsel: group m(a, b) = p(x, y): multicolumn not applied (<reason>)
 ```
 
-The relation names are those of the tables. A column list is in the order
+` (product)` after `NDM` means that no ndistinct statistics and no unique
+index gave the number, and it is the product of the per-column numbers.
+That is too high for correlated columns, and the estimate then comes out too
+low. The relation names are those of the tables. A column list is in the order
 of the sorted group clauses. `NDM` is the number of distinct values of M
 after the scaling for conditions on non-group columns. The second line is
 not printed for single-clause groups, or when no MCV statistics covers the

@@ -259,14 +259,17 @@ SELECT onoff('SELECT * FROM m JOIN p_empty ON m.a = p_empty.x AND m.b = p_empty.
 --
 -- Groups the multi-column path does not take.
 --
--- A group of three clauses, the statistics cover two of them: per-column
--- for all three, the same as with multicolumn = off.
+-- A group of three clauses, the statistics cover two of them.  The covered
+-- subset (a, b) goes by the multi-column path, with the same result as the
+-- join with p (598 rows out of 1000 * 200); c = z is left to the core
+-- (no usable index), 1/200: 1000 * 200 * 598/200000 / 200 = 2.99.
+-- With multicolumn = off: per-column for all three.
 CREATE TABLE p3 (x int, y int, z int) WITH (autovacuum_enabled = off);
 INSERT INTO p3 SELECT x, y, n FROM p;
 CREATE INDEX p3_xyz ON p3 (x, y, z);
 ANALYZE p3;
 CALL trace('SELECT * FROM m JOIN p3 ON m.a = p3.x AND m.b = p3.y AND m.c = p3.z');
-SELECT est('SELECT * FROM m JOIN p3 ON m.a = p3.x AND m.b = p3.y AND m.c = p3.z') AS three_clauses;
+SELECT chk('SELECT * FROM m JOIN p3 ON m.a = p3.x AND m.b = p3.y AND m.c = p3.z', 3) AS three_clauses;
 SET pg_refjoinsel.multicolumn = off;
 SELECT est('SELECT * FROM m JOIN p3 ON m.a = p3.x AND m.b = p3.y AND m.c = p3.z') AS three_clauses_per_column;
 RESET pg_refjoinsel.multicolumn;

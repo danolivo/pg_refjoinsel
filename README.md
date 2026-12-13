@@ -200,7 +200,9 @@ postmaster, inherited by every backend), `session_preload_libraries` or
 | `pg_refjoinsel.multicolumn` | `on` | Try the multi-column path for groups of clauses. |
 
 **This is a prototype for test systems.** It rewrites machine code of the
-running server. If the entry of the function does not look as expected, it
+running server. **Never put a breakpoint or a uprobe (gdb, `perf probe`,
+bpftrace) on `clauselist_selectivity_ext()` while it is loaded**: every
+backend crashes or corrupts memory. Probe `rjs_clauselist_detour()` instead. If the entry of the function does not look as expected, it
 patches nothing and logs a WARNING. The design, the formulas and the
 decisions still open are in [DESIGN-clauselist.md](DESIGN-clauselist.md).
 `examples/clauselist-demo.sql` shows both paths.

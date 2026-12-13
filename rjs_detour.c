@@ -35,6 +35,13 @@
  *
  * x86-64 Linux only.  This is a prototype for test systems.
  *
+ * Never put a breakpoint or a uprobe (gdb, perf probe, bpftrace) on
+ * clauselist_selectivity_ext() once it is patched.  The jump reads its target
+ * address as data from the patched bytes: an int3 written into them sends it
+ * to a garbage address, and a uprobe single-steps the original first
+ * instruction and then runs into the middle of our jump.  Every backend
+ * crashes or corrupts memory.  Probe rjs_clauselist_detour() instead.
+ *
  * Copyright (c) 2026, Andrei Lepikhov
  *
  *-------------------------------------------------------------------------
@@ -154,6 +161,7 @@ rjs_insn_length(const uint8 *p)
 		case 0x33:
 		case 0x39:
 		case 0x3b:
+		case 0x63:				/* movsxd */
 		case 0x85:
 		case 0x89:
 		case 0x8b:
@@ -186,7 +194,11 @@ rjs_insn_length(const uint8 *p)
 			op = *p++;
 			switch (op)
 			{
-					/* multi-byte nop, movups/movaps loads and stores */
+					/* multi-byte nop, movups/movaps loads and stores, movzx/movsx */
+				case 0xb6:
+				case 0xb7:
+				case 0xbe:
+				case 0xbf:
 				case 0x1f:
 				case 0x10:
 				case 0x11:
@@ -239,8 +251,12 @@ rjs_detour_install(rjs_clauselist_fn detour, const char **reason)
 	if (target == NULL)
 		target = (uint8 *) &clauselist_selectivity_ext;
 
-	/* Somebody else has already patched it: we will not stack on that */
-	if ((target[0] == 0xff && target[1] == 0x25) || target[0] == 0xe9)
+	/*
+	 * Somebody else has already patched it (another detour, or a breakpoint
+	 * or uprobe: int3): we will not stack on that.
+	 */
+	if ((target[0] == 0xff && target[1] == 0x25) || target[0] == 0xe9 ||
+		target[0] == 0xcc)
 	{
 		*reason = "the function is already redirected by another module";
 		return false;
@@ -286,11 +302,12 @@ rjs_detour_install(rjs_clauselist_fn detour, const char **reason)
 		*reason = "cannot make the code writable (W^X policy?)";
 		return false;
 	}
+	/* The original must be reachable before anything can jump to the detour */
+	rjs_clauselist_original = (rjs_clauselist_fn) tramp;
 	memcpy(target, patch, nstolen);
 	(void) rjs_set_protection(target, nstolen, PROT_READ | PROT_EXEC);
 	__builtin___clear_cache((char *) target, (char *) target + nstolen);
 
-	rjs_clauselist_original = (rjs_clauselist_fn) tramp;
 	return true;
 }
 
