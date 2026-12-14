@@ -218,12 +218,18 @@ the list to the original function.
   `pg_refjoinsel.scan_max_pages` pages is read under the planner's snapshot,
   with the query's simple conditions on it applied, if the other side has a
   usable btree index. Its own distinct join values (combinations, for a
-  group) are looked up in that index, at most `pg_refjoinsel.max_probes` of
-  them, chosen at random if there are more, and the rows behind each are
-  counted. The join size per row of the small table is the frequency-weighted
-  mean of the counts, scaled to all of it when only a sample was looked up,
-  and it is divided by the planner's estimate of the table's rows, so a
-  never-analyzed table is right too. No MCV list is needed on either side:
+  group) are looked up in that index, and the rows behind each are counted.
+  Values that the other side's MCV list holds (per-column, or extended
+  statistics for a group) need no lookup: they bring that list's frequency,
+  so the heaviest keys are never cut short by `count_limit`. Of the rest,
+  the values frequent in the small table (at least `1/max_probes` of it,
+  at most `max_probes/2` of them) are all looked up, and a random sample of
+  the others fills `max_probes` and is scaled to them. The selectivity is
+  relative to the rows read. A small table never vacuumed or analyzed is
+  counted when the planner first sees it (`get_relation_info_hook`), so the
+  planner's own row estimate for it is right too, for every clause. Only
+  pairs whose equivalence class holds no third column qualify. No MCV list
+  is needed on either side:
   this is the 1C case of a temporary table holding a portion of keys,
   unique or nearly so, joined to a register. It needs counting
   (`count_limit > 0`) and a join operator with the same type on both sides
@@ -232,9 +238,12 @@ the list to the original function.
   longer leaves such a pair to `eqjoinsel()`, and the multi-column path no
   longer declines a probed side with MCV statistics: the found values bring
   their own counts and the rest what the probed side leaves, so it need not
-  be uniform. Of two lists the one whose partner can be probed or read is
-  used, and of two such the one that covers more of its column.
-  `pg_refjoinsel.both_mcv = off` restores the old rule.
+  be uniform. A value of M that the probed side's list holds is taken from
+  that list without a lookup. Of two lists the one whose partner can be
+  probed or read is used, and of two such the one whose first `max_probes`
+  values cover more of its column. If both lists hold every value of their
+  columns, or the pair's equivalence class has a third column, the pair stays
+  with `eqjoinsel()`. `pg_refjoinsel.both_mcv = off` restores the old rule.
 * **Small probed side without an index.** If the probed side is a
   temporary table of the session with no usable index and at most
   `pg_refjoinsel.scan_max_pages` pages (4 by default), both paths read it
@@ -350,6 +359,7 @@ Other things to know before attaching an operator:
 | `pg_refjoinsel.tail` | `containment` | How to estimate the values that were not probed. `containment` keeps the planner's assumption that the smaller set of values is contained in the larger one. `extrapolate` additionally limits the matching fraction to `(found + 1) / (probed + 1)`, provided at least 10 values were probed. |
 | `pg_refjoinsel.count_limit` | `1000` | Maximum number of index entries counted per found value (at most 100000). `0` only checks that the value exists, and every partner brings the average number of rows. |
 | `pg_refjoinsel.trace` | `off` | Emits a `NOTICE` for every pair of columns that was considered: the index used and the number of values probed and found, or the reason the refinement was not applied. |
+| `pg_refjoinsel.log_timing` | `on` | Adds the time each estimate took to its log line (superuser). |
 | `pg_refjoinsel.log` | `off` | Reports estimates in the server log, one `LOG` line each, with the queryId of the statement (as in `pg_stat_statements`). `applied`: every join estimated here. `verbose`: also the ones declined, with the reason. Superuser only. See below. |
 
 All parameters except `pg_refjoinsel.log` can be set by any user in a
@@ -362,7 +372,7 @@ the estimate is computed (later uses come from the cache):
 LOG:  pg_refjoinsel: queryid Q: m(k) -> p(k): column via index p_k_idx: probed 32, found 32, rows per found value 700.0 (700..700, 11 counted), tail 68%: selectivity 0.0073, standard 0.0005
 LOG:  pg_refjoinsel: queryid Q: m(a, b) -> p(x, y): group (statistics s_m) via index p_xy: probed N, found F, rows per found value MEAN (MIN..MAX, C at the limit, L of S checked live), tail T%: selectivity S, standard S0
 LOG:  pg_refjoinsel: queryid Q: m(k) -> p(k): column via seqscan of 1 pages, 500 rows, 500 values: looked up L, found F: selectivity S, standard S0
-LOG:  pg_refjoinsel: queryid Q: tt16(k) -> reg(k): column via index reg_sep_k after reading the left side (3 pages, 500 rows, 500 values): probed 32, found 32, rows per found value 30.0 (30..30), tail 94%: selectivity S, standard S0
+LOG:  pg_refjoinsel: queryid Q: tt16(k) -> reg(k): column via index reg_sep_k after reading tt16 (3 pages, 500 rows, 500 values, 1 in the MCV list of reg): probed 32, found 32, rows per found value 30.0 (30..30), tail 94%: selectivity S, standard S0, 0.412 ms
 LOG:  pg_refjoinsel: queryid Q: m(k) = p(k): column not applied: MCV list on both sides
 ```
 

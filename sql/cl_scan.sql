@@ -150,11 +150,12 @@ SELECT statistics_name, n_distinct, array_length(most_common_freqs, 1) AS nitems
 -- The motivating case: a temporary table of 40 keys, which are the 40
 -- frequent values of big, joined without an index.
 --   sum = 20 * 0.01 + 20 * 0.005 = 0.3, rows_P = 40, selec = 0.3 / 40
--- Never analyzed, the planner takes keys40 for 10 pages of
--- (8192 - 24) / (24 + 8 + 4) = 226 rows (two int columns); the sum is
--- divided by those 2260 rows:
---   10000 * 2260 * 0.3 / 2260 = 3000, exact
--- (the core: 10000 * 2260 / 7040 = 3210.2)
+-- Never analyzed, the planner would take keys40 for 10 pages of
+-- (8192 - 24) / (24 + 8 + 4) = 226 rows (two int columns); the extension
+-- counts the 40 rows instead (get_relation_info_hook), and the sum is
+-- divided by the 40 rows read:
+--   10000 * 40 * 0.3 / 40 = 3000, exact
+-- (the core, with 2260 rows: 10000 * 2260 / 7040 = 3210.2)
 --
 CREATE TEMP TABLE keys40 (k int, n int);
 INSERT INTO keys40 SELECT i, i FROM generate_series(1, 40) i;
@@ -172,6 +173,7 @@ SELECT chk('SELECT * FROM big b JOIN keys40 t ON b.k = t.k', 3000) AS analyzed,
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 CALL trace('SELECT * FROM big b JOIN keys40 t ON b.k = t.k');
 SELECT chk('SELECT * FROM big b JOIN keys40 t ON b.k = t.k', 57) AS scan_off;
 RESET pg_refjoinsel.scan_max_pages;
@@ -312,6 +314,7 @@ SELECT chk('SELECT * FROM big b JOIN tnull t ON b.k = t.k', 1000) AS nulls,
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SELECT chk('SELECT * FROM big b JOIN tnull t ON b.k = t.k', 14) AS scan_off;
 RESET pg_refjoinsel.scan_max_pages;
 
@@ -346,10 +349,13 @@ CALL trace('SELECT * FROM big m JOIN tpair t ON m.a = t.a AND m.b = t.b WHERE m.
 SELECT chk('SELECT * FROM big m JOIN tpair t ON m.a = t.a AND m.b = t.b WHERE m.a NOT IN (1, 2)', 908) AS m_cond;
 -- A condition of P: t.a < 1000 passes 14 rows, found 0.11, tail (11, 12),
 -- (12, 11): 0.0002.  The planner, without statistics on t.a, takes 1/3
--- of P: 20 / 3 = 6.67 rows, rounded as the planner rounds it: rows_P = 7.
---   10000 * 7 * 0.1102 / 7 = 1102  (the join returns 1100)
+-- of P: 20 / 3 = 6.67 rows, rounded: 7.  The sum is relative to the 14
+-- rows read; the planner's error on P is left as the core leaves it (a
+-- correction folded into the selectivity would be applied once more for
+-- every other clause of P):
+--   10000 * 7 * 0.1102 / 14 = 551  (the join returns 1100)
 SELECT est('SELECT * FROM tpair t WHERE t.a < 1000') AS p_rows,
-       chk('SELECT * FROM big m JOIN tpair t ON m.a = t.a AND m.b = t.b WHERE t.a < 1000', 1102) AS p_cond;
+       chk('SELECT * FROM big m JOIN tpair t ON m.a = t.a AND m.b = t.b WHERE t.a < 1000', 551) AS p_cond;
 -- A condition that removes most of the rest of M: m.a IN (1, 2, 1001, 1002)
 --   same_sel = 0.02 + 2 * 0.0001 = 0.0202 (a's own MCV list), 202 rows
 --   items (1, 1), (2, 2) pass; ftail = 0.7 / (7040 - 40) = 0.0001 as above
@@ -485,13 +491,14 @@ SELECT chk('SELECT * FROM big b JOIN kidx t ON b.k = t.k', 3000) AS index_probed
 RESET pg_refjoinsel.max_probes;
 
 --
--- An empty P: not applied (it may be filled before execution).  The core,
--- with the planner's 10 pages of 255 rows for a table never analyzed:
---   10000 * 2550 / 7040 = 3622.2
+-- An empty P: not applied (it may be filled before execution).  Never
+-- analyzed, it is counted (0 rows) instead of the planner's 10 pages of
+-- 255 rows, so the join is estimated at the planner's minimum of 1 row
+-- (the core with 2550 rows: 10000 * 2550 / 7040 = 3622.2)
 --
 CREATE TEMP TABLE tempty (k int);
 CALL trace('SELECT * FROM big b JOIN tempty t ON b.k = t.k');
-SELECT chk('SELECT * FROM big b JOIN tempty t ON b.k = t.k', 3622) AS empty;
+SELECT chk('SELECT * FROM big b JOIN tempty t ON b.k = t.k', 1) AS empty;
 
 --
 -- The pass sees what the query would see.  ttx: 1001 .. 1040, analyzed
@@ -499,9 +506,9 @@ SELECT chk('SELECT * FROM big b JOIN tempty t ON b.k = t.k', 3622) AS empty;
 --   nothing found, tail 40 * 0.0001 = 0.004 (there is no floor):
 --   10000 * 40 * 0.004 / 40 = 40, exact
 -- Inserting 1 .. 10 in the transaction: 50 rows read, found 0.1, tail
--- 0.004; the planner keeps 40 rows (the density of the last ANALYZE),
--- and so does rows_P:
---   10000 * 40 * 0.104 / 40 = 1040, exact
+-- 0.004, relative to the 50 rows read; the planner keeps 40 rows (the
+-- density of the last ANALYZE), and that error stays:
+--   10000 * 40 * 0.104 / 50 = 832  (the join returns 1040)
 -- After ROLLBACK: 40 again.
 --
 CREATE TEMP TABLE ttx (k int);
@@ -512,7 +519,7 @@ SELECT chk('SELECT * FROM big b JOIN ttx t ON b.k = t.k', 40) AS tail_only;
 BEGIN;
 INSERT INTO ttx SELECT i FROM generate_series(1, 10) i;
 CALL trace('SELECT * FROM big b JOIN ttx t ON b.k = t.k');
-SELECT chk('SELECT * FROM big b JOIN ttx t ON b.k = t.k', 1040) AS in_transaction;
+SELECT chk('SELECT * FROM big b JOIN ttx t ON b.k = t.k', 832) AS in_transaction;
 ROLLBACK;
 SELECT chk('SELECT * FROM big b JOIN ttx t ON b.k = t.k', 40) AS rolled_back;
 

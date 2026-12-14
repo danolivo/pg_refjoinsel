@@ -13,6 +13,7 @@
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET client_min_messages = warning;
 DO $$
 DECLARE

@@ -23,6 +23,7 @@ CREATE DATABASE regress_rjs_utf8 TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C';
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET pg_refjoinsel.clauselist = off;
 \set VERBOSITY terse
 CREATE EXTENSION pg_refjoinsel;
@@ -119,6 +120,7 @@ SELECT pg_refjoinsel_detach_all();
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET pg_refjoinsel.clauselist = off;
 DROP DATABASE regress_rjs_utf8;
 SELECT count(*) AS operators_left_attached

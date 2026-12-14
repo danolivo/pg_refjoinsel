@@ -297,6 +297,15 @@ quarters of the equality conditions between a permanent table and a
 temporary table of at most 100 rows had no index usable on the temporary
 side (none at all, or the join column not leading).
 
+**Counted values are cached** per planner run (`RjsCache.counttab`, keyed by
+two hashes of the index, `count_limit` and every scan key argument), so the
+branches of a UNION ALL and the several paths reaching the same register do
+not look the same value up twice. The entries on pages that are not
+all-visible are collected during the scan, and a random sample of 16 is
+checked afterwards in block order, by reading the heap page and searching it
+(`heap_hot_search_buffer`) rather than through the index scan's heap fetch,
+which would prune the page during planning.
+
 **When.** P has no usable index, is a temporary table of this session (or
 any table with `scan_permanent = on`), and has at most `scan_max_pages`
 pages by `RelationGetNumberOfBlocks()`. `relP->pages` is not used: for a
@@ -408,13 +417,22 @@ combinations, are looked up in P's index with counting (`rjs_probe_index`):
 
 ```
 freq_v   = rows of M with combination v / rows of M read
-J        = sum(freq_v * count_v) over the looked-up v        rows of P per row of M
-           / (their total frequency) * (frequency of all non-NULL combinations)
-           when only a sample was looked up; if the sample found nothing,
-           one row for one more looked-up combination
-selec    = J * rows read / est(M rows under the conditions applied)
-           / (tuplesP * const_sel) / enum_join_sel
+known    = sum(freq_v * freqP(v) * tuplesP * const_sel)  over v in P's MCV list
+take-all = v with freq_v >= 1/max_probes, at most max_probes/2, all looked up
+sample   = up to max_probes - |take-all| of the rest, at random, looked up
+J        = known + sum(freq_v * count_v) over take-all
+           + sum(freq_v * count_v) over the sample / (its frequency) * (the rest's)
+           if the sample found nothing: the rest's frequency / (n + 2) * avgrows
+selec    = J / (tuplesP * const_sel) / enum_join_sel
 ```
+
+J is per row of M read under the conditions applied, which is what the
+planner multiplies with (its estimate of them). Folding a correction of that
+estimate into the selectivity would apply it once for every clause of M; a
+small table never vacuumed or analyzed is counted in `get_relation_info_hook`
+instead, which corrects the planner's own estimate. The same holds for 4a,
+whose sum is now relative to the rows of P read. A sample cut short by the
+visited-pages limit is not extrapolated: the read fails.
 
 Capped counts and found values left uncounted by the budget are handled as
 in 4 (Counts), with P's average when its number of distinct values is known.
@@ -433,7 +451,13 @@ formula taking P to be uniform. Counting removes that: found values bring
 their own counts, and the values outside M's list get what P leaves once
 they are taken out. So with `count_limit > 0` and `both_mcv = on` the pair is
 estimated: M is the side whose partner can be probed or read; if both can,
-the one whose list has the larger total frequency.
+the one whose first `max_probes` values have the larger total frequency. A
+value of M that P's list holds is not looked up: it brings P's frequency
+(`rjs_probe_with_pmcv`), which a count stopped at `count_limit` could only
+bound from below. The multi-column path does the same with P's extended MCV
+statistics. If both lists hold every value of their columns `eqjoinsel()` is
+exact and keeps the pair; so it does when the pair's equivalence class has a
+third column, where the planner would apply only some of the refined pairs.
 
 ## 5. Consistency
 
@@ -477,6 +501,7 @@ Known limits of the consistency:
 | `pg_refjoinsel.read_values` | on | read a small side and look its values up in the other's index (4b) |
 | `pg_refjoinsel.both_mcv` | on | estimate pairs with MCV lists on both sides (4c) |
 | `pg_refjoinsel.count_limit` | 1000 | index entries counted per found value (0: existence only, at most 100000) |
+| `pg_refjoinsel.log_timing` | on | add the time of each estimate to the log line |
 | `pg_refjoinsel.log` | off | `applied` / `verbose`: one LOG line per estimate with the queryId (superuser) |
 
 `pg_refjoinsel_detour_status()` (SQL, after `CREATE EXTENSION`) returns

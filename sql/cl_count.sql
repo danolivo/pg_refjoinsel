@@ -102,6 +102,7 @@ SET pg_refjoinsel.clauselist = on;
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET max_parallel_workers_per_gather = 0;
 SHOW pg_refjoinsel.count_limit;
 
@@ -638,10 +639,11 @@ SELECT chk('SELECT * FROM m_hot m JOIN dp ON dp.k = m.k', 846) AS rolled_back;
 -- how many of those are live, L, and
 --   count = 1 + 99 * L / 16, J = 0.05 * (count + 19), the join 3 * (count
 --   + 19); the join returns 3 * (50 + 19) = 207
--- The seed is fixed per value, so L is the same in every run: L = 7
--- (16 * 49 / 99 = 7.9 expected), count = 1 + 99 * 7 / 16 = 44.31,
--- 3 * 63.31 = 189.9; the log shows the range 1 .. 44 and the selectivity
--- 0.05 * 63.31 / 119 = 0.0266019.
+-- The seed is fixed per value, so L is the same in every run: L = 8
+-- (16 * 49 / 99 = 7.9 expected), count = 1 + 99 * 8 / 16 = 50.5,
+-- 3 * 69.5 = 208.5; the log shows the range 1 .. 50 and the selectivity
+-- 0.05 * 69.5 / 119 = 0.0292017.  (The sample is drawn after the scan,
+-- from all 99 entries, by a partial shuffle.)
 --
 CREATE TABLE dp2 (id int, k int) WITH (autovacuum_enabled = off);
 INSERT INTO dp2 SELECT j, 1 FROM generate_series(1, 100) j;
@@ -661,7 +663,7 @@ CALL plan('SELECT * FROM m_hot m JOIN dp2 ON dp2.k = m.k');
 RESET pg_refjoinsel.log;
 RESET client_min_messages;
 RESET compute_query_id;
-SELECT chk('SELECT * FROM m_hot m JOIN dp2 ON dp2.k = m.k', 190) AS sampled,
+SELECT chk('SELECT * FROM m_hot m JOIN dp2 ON dp2.k = m.k', 208) AS sampled,
        (SELECT count(*) FROM m_hot m JOIN dp2 ON dp2.k = m.k) AS actual;
 
 --

@@ -12,6 +12,7 @@
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET client_min_messages = warning;
 DO $$
 DECLARE
@@ -97,6 +98,7 @@ ANALYZE m, p;
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET search_path = rjs, public;
 SELECT chk('SELECT * FROM m JOIN p ON m.a = p.x AND m.b = p.y', 2) AS not_loaded;
 LOAD 'pg_refjoinsel';
@@ -410,6 +412,7 @@ SELECT pg_refjoinsel_attach('=(integer,integer)');
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET search_path = rjs, public;
 \set VERBOSITY terse
 SELECT chk('SELECT * FROM m JOIN p ON m.a = p.x AND m.b = p.y', 3) AS first_planning;

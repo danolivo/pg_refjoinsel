@@ -18,6 +18,7 @@
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 -- these tests cover the operator estimators; the detour has tests of its own
 SET pg_refjoinsel.clauselist = off;
 SET client_min_messages = warning;
@@ -535,6 +536,7 @@ SELECT pg_refjoinsel_attach('=(bytea,bytea)');
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET pg_refjoinsel.clauselist = off;
 SET search_path = rjs, public;
 SET pg_refjoinsel.tail = 'sometimes';
@@ -551,6 +553,7 @@ SHOW pg_refjoinsel.no_such_parameter;
 SET pg_refjoinsel.scan_max_pages = 0;
 SET pg_refjoinsel.read_values = off;
 SET pg_refjoinsel.both_mcv = off;
+SET pg_refjoinsel.log_timing = off;
 SET pg_refjoinsel.clauselist = off;
 SET search_path = rjs, public;
 LOAD 'pg_refjoinsel';
