@@ -11,7 +11,7 @@ EXTENSION = pg_refjoinsel
 DATA = pg_refjoinsel--1.0.sql
 
 REGRESS = attach basic index prefix types collation cache eclass joins relkinds security visibility planner nested scenarios stress \
-	cl_multicol cl_compref cl_percol cl_consistency cl_fallback cl_nulls cl_skew cl_collation cl_scan cl_count
+	cl_multicol cl_compref cl_percol cl_consistency cl_fallback cl_nulls cl_skew cl_collation cl_scan cl_count cl_read
 ISOLATION = concurrent
 
 ifdef USE_PGXS
