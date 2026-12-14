@@ -441,15 +441,23 @@ SELECT chk('SELECT * FROM m_n JOIN p ON m_n.a = p.x AND m_n.b = p.y WHERE m_n.a 
 --   nullP = 1 - 0.8 * 0.8 = 0.36; nd(x) = nd(y) = 200,
 --   nd_P = 200 * 200 clamped to the 250 rows
 --   ndM_rest = 300, ndP_rest = 250 - 2 = 248, match = 248/300
---   F = 0.4 + 0.3 * 0.82667 = 0.648, selec = 0.64 / 250 * 0.648
---   1000 * 250 * selec = 414.7  (the join returns 596; core 1.73)
+--   F = 0.4 + 0.3 * 0.82667 = 0.648
+-- The probes count the rows behind the two found values: one each, where
+-- the average (1 - nullP) / nd_P * 250 rows would say 0.64.  Too few are
+-- found (2 < 10) to judge the rest by, so it keeps the average:
+--   rows per M row = 0.4 * 1 + (0.648 - 0.4) * 0.64 = 0.55872
+--   1000 * 0.55872 = 558.7  (the join returns 596; core 1.73;
+--   without counting 0.64 / 250 * 0.648 * 250000 = 414.7)
 CREATE TABLE p_n (x int, y int) WITH (autovacuum_enabled = off);
 INSERT INTO p_n SELECT x, y FROM p;
 INSERT INTO p_n SELECT NULL, NULL FROM generate_series(1, 50);
 CREATE INDEX p_n_xy ON p_n (x, y);
 ANALYZE p_n;
 CALL trace('SELECT * FROM m JOIN p_n ON m.a = p_n.x AND m.b = p_n.y');
-SELECT chk('SELECT * FROM m JOIN p_n ON m.a = p_n.x AND m.b = p_n.y', 415) AS nulls_p;
+SELECT chk('SELECT * FROM m JOIN p_n ON m.a = p_n.x AND m.b = p_n.y', 559) AS nulls_p;
+SET pg_refjoinsel.count_limit = 0;
+SELECT chk('SELECT * FROM m JOIN p_n ON m.a = p_n.x AND m.b = p_n.y', 415) AS nulls_p_uncounted;
+RESET pg_refjoinsel.count_limit;
 
 --
 -- Both sides have a multi-column MCV list.

@@ -235,7 +235,10 @@ CALL trace('SELECT * FROM made_m m JOIN dim d ON m.x = d.y');
 -- which is also what eqjoinsel() would assume.
 SELECT est('SELECT * FROM made_m m JOIN dim d ON m.x = d.y') AS impossible_frequencies;
 -- with the probed side claiming a single distinct value the selectivity
--- would be 2.2 / 1; it is clamped to 1, that is 1000 * 200 rows
+-- would be 2.2 / 1; it is clamped to 1, that is 1000 * 200 rows.  That
+-- holds without counting: the counts (one row per found value) replace
+-- the claimed average, and the found share, scaled down to F = 1.0, gives
+-- 1.0 * 1 row per row of M, 1000 rows
 CREATE TABLE made_p (y bytea PRIMARY KEY) WITH (autovacuum_enabled = off);
 INSERT INTO made_p SELECT y FROM dim;
 ANALYZE made_p;
@@ -244,7 +247,10 @@ SELECT pg_restore_attribute_stats('schemaname', 'rjs', 'relname', 'made_p',
 ALTER TABLE made_p DROP CONSTRAINT made_p_pkey;
 CREATE INDEX made_p_y ON made_p (y);
 CALL trace('SELECT * FROM made_m m JOIN made_p d ON m.x = d.y');
+SELECT est('SELECT * FROM made_m m JOIN made_p d ON m.x = d.y') AS counted;
+SET pg_refjoinsel.count_limit = 0;
 SELECT est('SELECT * FROM made_m m JOIN made_p d ON m.x = d.y') AS clamped;
+RESET pg_refjoinsel.count_limit;
 SELECT pg_restore_attribute_stats('schemaname', 'rjs', 'relname', 'made_m',
            'attname', 'x', 'inherited', false,
            'null_frac', 1.0::real, 'n_distinct', 0::real,
