@@ -241,11 +241,42 @@ selec   = rjs_compute_selectivity(probe, minfreq, ndM', avail,
 ```
 
 `minfreq` is the frequency of the rarest item of the list, as in `main`.
-The result is clamped at `(1 - nullP) / ndP_c`, the value it would have if
-every row of M had a partner. `avail` can be raised to the MCV mass, which
+`F / divisor` is clamped at 1: no more rows of M can have a partner than
+the planner expects M to have. `avail` can be raised to the MCV mass, which
 may exceed the planner's estimate of M. The tail rules
 (containment, or extrapolation when `pg_refjoinsel.tail = extrapolate`) and
 the floor are the same as in `main`.
+
+**Counts.** Without counts every partner brings `(1 - nullP) / ndP_c` of
+P's part, its average. With `pg_refjoinsel.count_limit > 0` a probe that
+finds its value counts the index entries for it (all enumerated
+combinations, no heap checks after the first visible tuple), and both paths
+use
+
+```
+rows    = tuplesP * const_sel                 the part of P the lookups see
+avgrows = (1 - nullP) / ndP_c * rows
+count_v = entries on all-visible pages
+          + other entries * (live share of a random sample of 16)
+          a count that hit count_limit is raised to avgrows if that is larger
+mean    = (sum(count_v) + 1 * avgrows) / (ncounted + 1)
+found   = sum(freq_v * count_v) over counted v
+          + (mass_found - mass_counted) * mean        found but not counted
+          scaled by F / mass_found if larger than F
+rem     = max((rows * (1 - nullP) - sum of the found counts)
+              / max(ndP_c - nfound, 1), 1)
+share   = (mcv_mass - mass_probed) / rest             MCV values not probed
+J       = found + max(F - mass_found, 0) * (share * mean + (1 - share) * rem)
+selec   = J / (F * rows) * F / divisor   (F / divisor clamped at 1 here)
+```
+
+With no counts `J / (F * rows)` is `(1 - nullP) / ndP_c`, the old formula.
+The MCV values of M that were not probed take the counted values' mean
+rather than P's average: they come from the same population, and the keys a
+query brings are a biased sample of P. Values outside M's list are another
+population; they get what P leaves once the found values are taken out. A
+count cut short by the budget (`8 * count_limit` entries per call) is
+dropped, and that value and the ones after it are found but not counted.
 
 **Cache.** The key is (root, varno M, varno P, k, sorted `(attM, attP,
 opno, collation)`, up to `RJS_MAX_GROUP` = 8 clauses). Larger groups do
@@ -401,6 +432,8 @@ Known limits of the consistency:
 | `pg_refjoinsel.multicolumn` | on | try the multi-column path |
 | `pg_refjoinsel.scan_max_pages` | 4 | read a probed side without a usable index if it has at most this many pages (0: never, at most 64) |
 | `pg_refjoinsel.scan_permanent` | off | read permanent tables too, not only temporary ones |
+| `pg_refjoinsel.count_limit` | 1000 | index entries counted per found value (0: existence only, at most 100000) |
+| `pg_refjoinsel.log` | off | `applied` / `verbose`: one LOG line per estimate with the queryId (superuser) |
 
 `pg_refjoinsel_detour_status()` (SQL, after `CREATE EXTENSION`) returns
 `installed`, `failure`, and this backend's counters `calls` (detour

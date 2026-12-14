@@ -1153,9 +1153,9 @@ SELECT name, setting, min_val, max_val, enumvals, context, vartype
               name               |   setting   | min_val | max_val |         enumvals          |  context  | vartype 
 ---------------------------------+-------------+---------+---------+---------------------------+-----------+---------
  pg_refjoinsel.clauselist        | off         |         |         |                           | user      | bool
- pg_refjoinsel.count_limit       | 1000        | 0       | 1000000 |                           | user      | integer
+ pg_refjoinsel.count_limit       | 1000        | 0       | 100000  |                           | user      | integer
  pg_refjoinsel.enable            | on          |         |         |                           | user      | bool
- pg_refjoinsel.log               | off         |         |         | {off,applied,all}         | superuser | enum
+ pg_refjoinsel.log               | off         |         |         | {off,applied,verbose}     | superuser | enum
  pg_refjoinsel.max_prefix_values | 4           | 0       | 64      |                           | user      | integer
  pg_refjoinsel.max_probes        | 32          | 0       | 1000    |                           | user      | integer
  pg_refjoinsel.multicolumn       | on          |         |         |                           | user      | bool

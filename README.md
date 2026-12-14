@@ -48,6 +48,31 @@ it computes the join selectivity:
 
 With zero probes the formula is exactly the one `eqjoinsel()` uses.
 
+How many rows of the indexed side each partner brings is not taken from
+its average. A probe that finds its value goes on counting the index
+entries for it, up to `pg_refjoinsel.count_limit` (1000 by default). The
+keys a query brings along are seldom an average sample of a large table:
+in the 1C workload a temporary table holds the portion of keys being
+processed, and their rows in a register differ from the register's average
+by tens of times either way. Then:
+
+* a counted value brings its own count. A count that reaches the limit is a
+  lower bound, and gives way to the average if that is larger;
+* the mean count, pulled slightly towards the average (as if one more value
+  with the average count had been counted), stands for the found values
+  left uncounted and for the values of the MCV list that were not probed;
+* the values outside the MCV list bring what the indexed side has left once
+  the found values and their rows are taken out: its remaining rows over its
+  remaining distinct values, at least one row.
+
+Entries on all-visible heap pages count as rows. Of the others, a random
+sample of 16 per value (reservoir sampling, seeded per value so that plans
+do not change by chance) is checked under the planner's snapshot, and the
+share of live rows in it is applied to the rest; dead, aborted and
+in-progress rows therefore count only in proportion. All counts of one
+estimate together read at most `8 * count_limit` entries; values found
+after that are not counted and bring the mean.
+
 The result is cached while one statement is planned. If the restriction
 estimator is attached as well (see Usage), the same number is returned for
 the clause used as a parameterized index condition, so the two estimates
@@ -145,7 +170,11 @@ Everything else is left to the standard estimators:
 
 For one pair of columns the extension does at most `pg_refjoinsel.max_probes
 * pg_refjoinsel.max_prefix_values` index descents, each followed by at most
-one heap page visit to check visibility unless the page is all-visible. If
+one heap page visit to check visibility unless the page is all-visible, and
+then by reading up to `pg_refjoinsel.count_limit` index entries of the value
+(a few leaf pages at 1000), at most `8 * count_limit` for the pair, with
+about 16 * (1 + ln(n / 16)) heap checks per value over n entries on pages
+that are not all-visible. If
 the side with the MCV list has simple conditions on the join column, up to
 `4 * pg_refjoinsel.max_probes` of its MCV values are tested against them
 with the operator functions, which is the kind of work the planner's own
@@ -294,9 +323,33 @@ Other things to know before attaching an operator:
 | `pg_refjoinsel.max_probes` | `32` | Maximum number of MCV values looked up per pair of columns. `0` disables probing. |
 | `pg_refjoinsel.max_prefix_values` | `4` | Maximum number of value combinations tried for the leading index columns that are bound by a join clause rather than a constant. `0` requires constants. The worst case for one pair of columns is `max_probes * max_prefix_values` index descents. |
 | `pg_refjoinsel.tail` | `containment` | How to estimate the values that were not probed. `containment` keeps the planner's assumption that the smaller set of values is contained in the larger one. `extrapolate` additionally limits the matching fraction to `(found + 1) / (probed + 1)`, provided at least 10 values were probed. |
+| `pg_refjoinsel.count_limit` | `1000` | Maximum number of index entries counted per found value (at most 1000000). `0` only checks that the value exists, and every partner brings the average number of rows. |
 | `pg_refjoinsel.trace` | `off` | Emits a `NOTICE` for every pair of columns that was considered: the index used and the number of values probed and found, or the reason the refinement was not applied. |
+| `pg_refjoinsel.log` | `off` | Reports estimates in the server log, one `LOG` line each, with the queryId of the statement (as in `pg_stat_statements`). `applied`: every join estimated here. `verbose`: also the ones declined, with the reason. Superuser only. See below. |
 
-All parameters can be set by any user in a session.
+All parameters except `pg_refjoinsel.log` can be set by any user in a
+session.
+
+A line of `pg_refjoinsel.log` is written once per join and planning, when
+the estimate is computed (later uses come from the cache):
+
+```
+LOG:  pg_refjoinsel: queryid Q: m(k) -> p(k): column via index p_k_idx: probed 32, found 32, rows per found value 700.0 (700..700, 11 counted), tail 68%: selectivity 0.0073, standard 0.0005
+LOG:  pg_refjoinsel: queryid Q: m(a, b) -> p(x, y): group (statistics s_m) via index p_xy: probed N, found F, rows per found value MEAN (MIN..MAX, C at the limit, L of S checked live), tail T%: selectivity S, standard S0
+LOG:  pg_refjoinsel: queryid Q: m(k) -> p(k): column via seqscan of 1 pages, 500 rows, 500 values: looked up L, found F: selectivity S, standard S0
+LOG:  pg_refjoinsel: queryid Q: m(k) = p(k): column not applied: MCV list on both sides
+```
+
+The side before `->` is the one whose MCV list was used, the side after it
+the probed (or read) table. `N counted` appears when the budget left some
+found values uncounted; `L of S checked live` sums the heap checks of all
+values; `tail` is the share of the matching rows of M that rests on values
+that were not looked up. Write `SET pg_refjoinsel.log = verbose` (`all` would
+need quotes, so the value is called `verbose`). The queryId is 0 unless
+`compute_query_id` is on (or `auto` with `pg_stat_statements` loaded). `standard` is what the operator's own estimator
+gives for the same clauses as an inner join: the product of the per-clause
+estimates for a group. The selectivity is relative to the rows of the
+probed table that the planner multiplies it with.
 
 ## Limitations
 

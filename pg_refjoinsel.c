@@ -45,6 +45,7 @@
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
+#include "common/pg_prng.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -60,7 +61,6 @@
 #include "optimizer/plancat.h"
 #include "optimizer/restrictinfo.h"
 #include "optimizer/paths.h"
-#include "optimizer/planner.h"
 #include "parser/parsetree.h"
 #include "statistics/statistics.h"
 #include "storage/bufmgr.h"
@@ -96,6 +96,29 @@ PG_FUNCTION_INFO_V1(pg_refjoinsel_detour_status);
  * VISITED_PAGES_LIMIT in get_actual_variable_endpoint().
  */
 #define RJS_VISITED_PAGES_LIMIT 100
+
+/*
+ * When counting the rows behind a found value, a random sample of this many
+ * of its index entries on heap pages that are not all-visible is checked in
+ * the heap; the share of live rows in it stands for all such entries.  Over
+ * n such entries about RJS_COUNT_SAMPLE * (1 + ln(n / RJS_COUNT_SAMPLE))
+ * heap checks are made.
+ */
+#define RJS_COUNT_SAMPLE 16
+
+/*
+ * All the counts of one estimate together read at most this many times
+ * count_limit index entries.  Values found after that are not counted and
+ * bring the mean of the counted ones.
+ */
+#define RJS_COUNT_BUDGET 8
+
+/*
+ * The mean count of the counted values is pulled towards P's average as if
+ * this many values with the average count had been counted too, so that a
+ * handful of counts does not decide alone.
+ */
+#define RJS_COUNT_PRIOR 1
 
 /*
  * The hit ratio of the probes is applied to the values that were not
@@ -144,13 +167,13 @@ typedef enum RjsLogMode
 {
 	RJS_LOG_OFF,
 	RJS_LOG_APPLIED,			/* the joins we estimated */
-	RJS_LOG_ALL,				/* ... and the ones we declined, with the reason */
+	RJS_LOG_VERBOSE,			/* ... and the ones we declined, with the reason */
 } RjsLogMode;
 
 static const struct config_enum_entry rjs_log_options[] = {
 	{"off", RJS_LOG_OFF, false},
 	{"applied", RJS_LOG_APPLIED, false},
-	{"all", RJS_LOG_ALL, false},
+	{"verbose", RJS_LOG_VERBOSE, false},
 	{NULL, 0, false}
 };
 
@@ -167,9 +190,6 @@ static bool rjs_clauselist = true;
 static bool rjs_multicolumn = true;
 static int	rjs_log = RJS_LOG_OFF;
 
-/* queryId of the statement being planned, for the log lines */
-static int64 rjs_cur_queryid = 0;
-static planner_hook_type rjs_prev_planner_hook = NULL;
 
 /*
  * How one estimate was made, filled in by the estimators while
@@ -193,7 +213,13 @@ typedef struct RjsLogRec
 	int			nfound;
 	bool		counted;		/* rows behind the found values were counted */
 	double		meanrows;		/* ... their mean */
+	double		minrows;		/* ... the smallest and largest */
+	double		maxrows;
 	int			ncapped;		/* ... how many hit count_limit */
+	int			ncounted;		/* found values counted within the budget */
+	int			nsampled;		/* entries checked in the heap, and live */
+	int			nlive;
+	double		tail_share;		/* share of F from values not looked up */
 	const char *reason;			/* why the estimate was declined */
 } RjsLogRec;
 
@@ -302,7 +328,18 @@ typedef struct RjsProbe
 	double		count_sum;		/* sum of the counts of the found values */
 	double		count_weighted; /* sum of frequency times count, likewise */
 	double		capped_mass;	/* sum of the frequencies of capped values */
+	double		capped_weighted;	/* their share of count_weighted */
+	double		capped_sum;		/* their share of count_sum */
 	double		count_limit;	/* the limit the counts were taken with */
+	int			ncounted;		/* found values that were counted */
+	double		mass_counted;	/* ... and their frequencies */
+	double		mcv_mass;		/* set by the caller: MCV mass of M that can
+								 * reach the join, probed or not */
+	double		count_min;		/* smallest and largest count */
+	double		count_max;
+	int64		nunsure;		/* entries on pages that are not all-visible */
+	int			nsampled;		/* ... of which checked in the heap */
+	int			nlive;			/* ... and found live */
 } RjsProbe;
 
 /*
@@ -1132,7 +1169,17 @@ rjs_choose_index(PlannerInfo *root, RelOptInfo *rel, Node *node,
  * Visibility is checked like get_actual_variable_endpoint() does it: with
  * SnapshotNonVacuumable, which accepts everything that is not known dead,
  * and with a limit on the heap pages visited in vain.  When the limit is
- * hit we stop; the value being looked up then counts as not probed.
+ * hit we stop; the value being looked up then counts as not probed.  The
+ * limit applies only until a value is found.
+ *
+ * With count_limit > 0, a found value's index entries are then counted, in
+ * every enumerated combination: the sum assumes that the join column
+ * determines the enumerated columns, as for a composite reference, and
+ * overcounts by up to the number of combinations otherwise.  Entries on
+ * all-visible pages count as rows; of the others a random sample is checked
+ * under the planner's snapshot (see RJS_COUNT_SAMPLE).  Entries before the
+ * first visible one are not counted.  All counts of one call together stay
+ * within RJS_COUNT_BUDGET * count_limit entries.
  */
 static void
 rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
@@ -1145,12 +1192,14 @@ rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
 	Relation	indexRel;
 	TupleTableSlot *slot;
 	SnapshotData snapshot;
+	Snapshot	countsnap;
 	IndexScanDesc scan;
 	Buffer		vmbuffer = InvalidBuffer;
 	BlockNumber last_heap_block = InvalidBlockNumber;
 	int			nvisited = 0;
 	bool		giveup = false;
 	bool		counting = rjs_count_limit > 0;
+	int64		budget = (int64) rjs_count_limit * RJS_COUNT_BUDGET;
 	int			i;
 
 	memset(probe, 0, sizeof(RjsProbe));
@@ -1170,6 +1219,8 @@ rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
 
 	slot = table_slot_create(heapRel, NULL);
 	InitNonVacuumableSnapshot(snapshot, GlobalVisTestFor(heapRel));
+	/* Counted rows are the ones the query will see */
+	countsnap = ActiveSnapshotSet() ? GetActiveSnapshot() : &snapshot;
 	scan = index_beginscan(heapRel, indexRel, &snapshot, NULL,
 						   plan->nkeys, 0);
 
@@ -1177,16 +1228,25 @@ rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
 	{
 		bool		found = false;
 		bool		capped = false;
-		double		count = 0.0;
+		bool		counting_value = counting && budget > 0;
+		int64		limit = Min((int64) rjs_count_limit, budget);
+		int64		nsure = 0;		/* entries known to be live rows */
+		int64		nunsure = 0;	/* entries on pages not all-visible */
+		int			nsampled = 0;	/* ... in the sample */
+		bool		livesample[RJS_COUNT_SAMPLE];	/* ... live or not */
+		int			nlive = 0;
+		pg_prng_state prng;
+		double		count;
 		int			combo;
 
 		for (int d = 0; d < plan->nvals; d++)
 			plan->skeys[plan->valkey[d]].sk_argument =
 				values[i * plan->nvals + d];
+		pg_prng_seed(&prng, UINT64CONST(0x9E3779B97F4A7C15) * (i + 1));
 
 		for (combo = 0;
 			 combo < plan->ncombos && !giveup &&
-			 (!found || (counting && !capped));
+			 (!found || (counting_value && !capped));
 			 combo++)
 		{
 			ItemPointer tid;
@@ -1214,18 +1274,62 @@ rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
 
 				/*
 				 * Once the value is known to exist, the remaining entries
-				 * are only counted.  Their heap tuples are not checked: a
-				 * few dead ones do not matter for an estimate, and checking
-				 * would cost a heap access per entry.
+				 * are counted.  An entry on an all-visible heap page is a
+				 * live row.  For the others, a sample of RJS_COUNT_SAMPLE
+				 * is checked under the planner's snapshot, and the share of
+				 * live rows among them is applied to the rest: the keys a
+				 * query is processing are often the ones other sessions are
+				 * rewriting, so their dead entries are not negligible.
 				 */
 				if (found)
 				{
-					if (((int64) count & 4095) == 0)
-						CHECK_FOR_INTERRUPTS();
-					if (++count >= rjs_count_limit)
+					/* An entry beyond the limit: the count is a lower bound */
+					if (nsure + nunsure >= limit)
 					{
 						capped = true;
 						break;
+					}
+					if (((int64) (nsure + nunsure) & 4095) == 0)
+						CHECK_FOR_INTERRUPTS();
+					if (VM_ALL_VISIBLE(heapRel, block, &vmbuffer))
+						nsure++;
+					else
+					{
+						int			slotno = -1;
+
+						/*
+						 * A reservoir sample of the entries on pages that
+						 * are not all-visible: the first RJS_COUNT_SAMPLE
+						 * ones, then entry n replaces a random one with
+						 * probability RJS_COUNT_SAMPLE / n.  Only entries
+						 * that enter the sample are checked.  The generator
+						 * is seeded per value, so a plan does not change
+						 * from one planning to the next by chance.
+						 */
+						nunsure++;
+						if (nsampled < RJS_COUNT_SAMPLE)
+							slotno = nsampled++;
+						else
+						{
+							uint64		r = pg_prng_uint64_range(&prng, 0,
+																 nunsure - 1);
+
+							if (r < RJS_COUNT_SAMPLE)
+								slotno = (int) r;
+						}
+						if (slotno >= 0)
+						{
+							bool		call_again = false;
+							bool		all_dead = false;
+
+							livesample[slotno] =
+								table_index_fetch_tuple(scan->xs_heapfetch,
+														tid, countsnap, slot,
+														&call_again,
+														&all_dead);
+							if (livesample[slotno])
+								ExecClearTuple(slot);
+						}
 					}
 					continue;
 				}
@@ -1240,14 +1344,9 @@ rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
 				if (visible)
 				{
 					found = true;
-					count = 1.0;
-					if (!counting)
+					nsure = 1;
+					if (!counting_value)
 						break;
-					if (count >= rjs_count_limit)
-					{
-						capped = true;
-						break;
-					}
 					continue;
 				}
 
@@ -1267,25 +1366,51 @@ rjs_probe_index(Oid heapoid, RjsIndexPlan *plan,
 		if (giveup)
 			break;
 
+		for (int j = 0; j < nsampled; j++)
+			nlive += livesample[j] ? 1 : 0;
+		count = nsure;
+		if (nunsure > 0)
+			count += (double) nunsure * nlive / Max(nsampled, 1);
+
 		probe->nprobed++;
 		probe->mass_probed += freqs[i];
 		if (found)
 		{
 			probe->nfound++;
 			probe->mass_found += freqs[i];
-			if (counting)
+			/*
+			 * A count cut short by the budget, not by count_limit, says
+			 * nothing: the value is left uncounted like the ones after it.
+			 */
+			if (counting_value && capped && limit < rjs_count_limit)
 			{
+				budget = 0;
+				counting_value = false;
+			}
+			if (counting_value)
+			{
+				budget -= nsure + nunsure;
+				probe->ncounted++;
+				probe->mass_counted += freqs[i];
+				if (probe->ncounted == 1 || count < probe->count_min)
+					probe->count_min = count;
+				probe->count_max = Max(probe->count_max, count);
+				probe->nunsure += nunsure;
+				probe->nsampled += nsampled;
+				probe->nlive += nlive;
 				probe->count_sum += count;
 				probe->count_weighted += freqs[i] * count;
 				if (capped)
 				{
 					probe->ncapped++;
 					probe->capped_mass += freqs[i];
+					probe->capped_weighted += freqs[i] * count;
+					probe->capped_sum += count;
 				}
 			}
 		}
 	}
-	probe->counted = counting && probe->nfound > 0;
+	probe->counted = probe->ncounted > 0;
 	probe->count_limit = rjs_count_limit;
 
 	if (vmbuffer != InvalidBuffer)
@@ -1611,8 +1736,9 @@ rjs_apply_filter(PlannerInfo *root, RelOptInfo *relM, Var *varM,
  * Turn the probe result into a join selectivity.
  *
  * M is the side with the MCV list, P the probed side.  P has no MCV list,
- * so each of its ndP distinct values is taken to hold (1 - nullP) / ndP of
- * its rows.  The selectivity is the sum over values of freqM(v) * freqP(v).
+ * so without counts each of its ndP distinct values is taken to hold
+ * (1 - nullP) / ndP of its rows (see below for counts).  The selectivity is
+ * the sum over values of freqM(v) * freqP(v).
  * Let F be the fraction of M's rows that have a partner in P:
  *
  *	 - probed values that were found contribute their exact frequency in M;
@@ -1660,11 +1786,18 @@ rjs_apply_filter(PlannerInfo *root, RelOptInfo *relM, Var *varM,
  *
  * F is the share of M's rows that have a partner.  How many rows of P each
  * of them finds is taken as P's average, (1 - nullP) / ndP_const of the
- * part, unless the probes counted the rows behind the found values.  Then
- * a found value brings its own count, and the values of M that were not
- * looked up bring the mean count of the found ones.  'rowsP_const' is the
- * number of rows in the part of P the lookups see, to turn counts into
- * fractions of it.
+ * part, unless the probes counted the rows behind the found values.  Then:
+ *
+ *	 - a counted value brings its own count (one that hit the limit, at
+ *	   least the average);
+ *	 - the mean count, pulled towards the average by RJS_COUNT_PRIOR
+ *	   values, stands for found values left uncounted by the budget and for
+ *	   M's MCV values that were not looked up;
+ *	 - M's values outside its MCV list bring what P's rows and values leave
+ *	   once the found values are taken out.
+ *
+ * 'rowsP_const' is the number of rows in the part of P the lookups see, to
+ * turn counts into fractions of it.
  *
  * With 'cap_to_m', F is not taken to exceed the planner's estimate of M:
  * no more rows of M can find a partner than there are.
@@ -1677,7 +1810,8 @@ rjs_compute_selectivity(const RjsProbe *probe, double minfreq,
 						double ndM, double avail,
 						double ndP, double ndP_const, double ndP_enum,
 						double nullP, double rowsP_const,
-						Selectivity divisor, bool cap_to_m)
+						Selectivity divisor, bool cap_to_m,
+						double *tail_share)
 {
 	double		rest;
 	double		ndM_rest;
@@ -1724,6 +1858,10 @@ rjs_compute_selectivity(const RjsProbe *probe, double minfreq,
 		F = Max(F, Min(minfreq, RJS_MAX_FLOOR) * match_containment);
 	F = Min(F, Max(avail, 0.0));
 
+	/* How much of F rests on values that were not looked up */
+	if (tail_share)
+		*tail_share = F > 0.0 ? Max(F - probe->mass_found, 0.0) / F : 0.0;
+
 	/* Rows of P per partner, as a fraction of the part the lookups see */
 	mult = (1.0 - nullP) / ndP_const;
 
@@ -1731,17 +1869,34 @@ rjs_compute_selectivity(const RjsProbe *probe, double minfreq,
 	{
 		double		rows = Max(rowsP_const, 1.0);
 		double		avgrows = mult * rows;
-		double		extra = Max(avgrows - probe->count_limit, 0.0);
 		double		found_rows;
 		double		sum_rows;
-		double		tailrows;
+		double		mean;
+		double		share_mcv;
+		double		remrows;
+		double		tail = Max(F - probe->mass_found, 0.0);
 
 		/*
 		 * A value whose count hit the limit has at least that many rows.
 		 * Without a better guess it gets the average if that is more.
 		 */
-		found_rows = probe->count_weighted + probe->capped_mass * extra;
-		sum_rows = probe->count_sum + probe->ncapped * extra;
+		found_rows = probe->count_weighted - probe->capped_weighted +
+			Max(probe->capped_weighted, probe->capped_mass * avgrows);
+		sum_rows = probe->count_sum - probe->capped_sum +
+			Max(probe->capped_sum, probe->ncapped * avgrows);
+
+		/*
+		 * The mean count, pulled towards P's average by RJS_COUNT_PRIOR
+		 * values with that count.  It stands for the found values that the
+		 * budget left uncounted, and for the values of M's MCV list that
+		 * were not looked up: they come from the same population as the
+		 * counted ones, and the keys a query brings along are seldom an
+		 * average sample of P.
+		 */
+		mean = (sum_rows + RJS_COUNT_PRIOR * avgrows) /
+			(probe->ncounted + RJS_COUNT_PRIOR);
+		found_rows += (probe->mass_found - probe->mass_counted) * mean;
+		sum_rows += (probe->nfound - probe->ncounted) * mean;
 
 		/*
 		 * Frequencies that add up to more than F (statistics written by
@@ -1751,15 +1906,22 @@ rjs_compute_selectivity(const RjsProbe *probe, double minfreq,
 			found_rows *= F / probe->mass_found;
 
 		/*
-		 * The values of M that were not looked up are taken to have as many
-		 * partners each as the found ones had on average, if enough were
-		 * found to say so; the keys a query brings along are seldom an
-		 * average sample of P.  Otherwise P's own average is all we have.
+		 * Values of M outside its MCV list are another population.  They
+		 * get what P's average leaves once the found values and their rows
+		 * are taken out: the rows not counted, over the values not found.
+		 * A partner has at least one row.
 		 */
-		tailrows = probe->nfound >= RJS_MIN_EXTRAPOLATE_PROBES ?
-			sum_rows / probe->nfound : avgrows;
+		remrows = Max(rows * (1.0 - nullP) - sum_rows, 0.0) /
+			Max(ndP_const - probe->nfound, 1.0);
+		remrows = Max(remrows, 1.0);
 
-		mult = (found_rows + Max(F - probe->mass_found, 0.0) * tailrows) /
+		/* The part of the tail that is M's MCV values not looked up */
+		share_mcv = rest > 0.0 ?
+			Min(Max(probe->mcv_mass - probe->mass_probed, 0.0) / rest, 1.0) :
+			0.0;
+
+		mult = (found_rows +
+				tail * (share_mcv * mean + (1.0 - share_mcv) * remrows)) /
 			(F * rows);
 	}
 
@@ -2421,6 +2583,7 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 	int			nexcluded;
 	double		avail;
 	double		tuplesP;
+	double		tail_share = 0.0;
 	Selectivity divisor;
 
 	/*
@@ -2430,9 +2593,9 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 	if (!rjs_column_selectable(root, var1->varno, var1->varattno) ||
 		!rjs_column_selectable(root, var2->varno, var2->varattno))
 	{
+		rjs_logrec.reason = "no privilege to read the columns";
 		if (rjs_trace)
-			rjs_trace_skip(root, var1, var2,
-						   "no privilege to read the columns");
+			rjs_trace_skip(root, var1, var2, rjs_logrec.reason);
 		return false;
 	}
 
@@ -2639,6 +2802,13 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 		goto cleanup;
 	}
 	probe.nexcluded = nexcluded;
+	{
+		double		mcvmass = 0.0;
+
+		for (int i = 0; i < sslot.nvalues; i++)
+			mcvmass += sslot.numbers[i];
+		probe.mcv_mass = Max(mcvmass - filter.mass_excluded, 0.0);
+	}
 
 	/*
 	 * The part of M that passes its conditions on the join column: the
@@ -2662,7 +2832,7 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 														  plan.enum_sel),
 									 rjs_nullfrac(vardataP),
 									 tuplesP * plan.const_sel,
-									 divisor, false);
+									 divisor, false, &tail_share);
 	applied = true;
 
 	rjs_logrec.have_method = true;
@@ -2676,8 +2846,14 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 	rjs_logrec.nprobed = probe.nprobed;
 	rjs_logrec.nfound = probe.nfound;
 	rjs_logrec.counted = probe.counted;
-	rjs_logrec.meanrows = probe.counted ? probe.count_sum / probe.nfound : 0.0;
+	rjs_logrec.meanrows = probe.counted ? probe.count_sum / probe.ncounted : 0.0;
+	rjs_logrec.minrows = probe.count_min;
+	rjs_logrec.maxrows = probe.count_max;
 	rjs_logrec.ncapped = probe.ncapped;
+	rjs_logrec.ncounted = probe.ncounted;
+	rjs_logrec.nsampled = probe.nsampled;
+	rjs_logrec.nlive = probe.nlive;
+	rjs_logrec.tail_share = tail_share;
 
 	if (rjs_trace)
 	{
@@ -2776,15 +2952,20 @@ rjs_log_estimate(PlannerInfo *root, const char *path, Var **vars1,
 				 Selectivity standard)
 {
 	RjsLogRec  *r = &rjs_logrec;
+	PlannerInfo *top = root;
 	StringInfoData buf;
 
 	if (applied ? !r->have_method :
-		(rjs_log != RJS_LOG_ALL || r->reason == NULL))
+		(rjs_log != RJS_LOG_VERBOSE || r->reason == NULL))
 		return;
+
+	/* The statement's queryId is on the Query of the top level */
+	while (top->parent_root != NULL)
+		top = top->parent_root;
 
 	initStringInfo(&buf);
 	appendStringInfo(&buf, "pg_refjoinsel: queryid %lld: ",
-					 (long long) rjs_cur_queryid);
+					 (long long) top->parse->queryId);
 	if (applied)
 	{
 		rjs_log_side(&buf, r->relM, r->attnoM, r->k);
@@ -2806,11 +2987,18 @@ rjs_log_estimate(PlannerInfo *root, const char *path, Var **vars1,
 							 idxname ? idxname : "?", r->nprobed, r->nfound);
 			if (r->counted)
 			{
-				appendStringInfo(&buf, ", %.1f rows per found value",
-								 r->meanrows);
+				appendStringInfo(&buf, ", rows per found value %.1f (%.0f..%.0f",
+								 r->meanrows, r->minrows, r->maxrows);
+				if (r->ncounted < r->nfound)
+					appendStringInfo(&buf, ", %d counted", r->ncounted);
 				if (r->ncapped > 0)
-					appendStringInfo(&buf, " (%d at the limit)", r->ncapped);
+					appendStringInfo(&buf, ", %d at the limit", r->ncapped);
+				if (r->nsampled > 0)
+					appendStringInfo(&buf, ", %d of %d checked live",
+									 r->nlive, r->nsampled);
+				appendStringInfoChar(&buf, ')');
 			}
+			appendStringInfo(&buf, ", tail %.0f%%", r->tail_share * 100.0);
 		}
 		appendStringInfo(&buf, ": selectivity %.6g", selec);
 		if (standard >= 0.0)
@@ -2854,6 +3042,7 @@ rjs_pair_selectivity(PlannerInfo *root, Oid opno, Oid collation,
 	RjsCache   *cache;
 	RjsKey		key;
 	RjsEntry   *entry;
+	RjsLogRec	saved_logrec;
 	bool		found;
 	bool		applied;
 	Selectivity result = 0.0;
@@ -2904,6 +3093,7 @@ rjs_pair_selectivity(PlannerInfo *root, Oid opno, Oid collation,
 		return entry->applied;
 	}
 
+	saved_logrec = rjs_logrec;
 	memset(&rjs_logrec, 0, sizeof(rjs_logrec));
 	applied = rjs_compute(root, opno, collation,
 						  left, lvar, right, rvar, &result);
@@ -2918,6 +3108,7 @@ rjs_pair_selectivity(PlannerInfo *root, Oid opno, Oid collation,
 						 applied ?
 						 rjs_standard_selectivity(root, opno, collation,
 												  left, right) : -1.0);
+	rjs_logrec = saved_logrec;
 
 	*selec = result;
 	return applied;
@@ -3438,7 +3629,13 @@ typedef struct RjsGroupResult
 	int			scanentries;	/* ... its distinct combinations */
 	bool		counted;		/* rows behind the found values were counted */
 	double		meanrows;		/* ... their mean */
+	double		minrows;
+	double		maxrows;
 	int			ncapped;		/* ... how many hit count_limit */
+	int			ncounted;
+	int			nsampled;
+	int			nlive;
+	double		tail_share;
 	Var		   *varsM[RJS_MAX_GROUP];
 	Var		   *varsP[RJS_MAX_GROUP];
 } RjsGroupResult;
@@ -3451,7 +3648,7 @@ typedef struct RjsGroupResult
  */
 static bool
 rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
-				   RjsGroupResult *res, const char **reason)
+				   bool probe_it, RjsGroupResult *res, const char **reason)
 {
 	Var		  **varsM = res->varsM;
 	Var		  **varsP = res->varsP;
@@ -3855,6 +4052,17 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	ndMeff = tested_nongroup != NIL ?
 		rjs_subset_ndistinct(ndM, relM->tuples, nongroup_sel) : ndM;
 
+	/*
+	 * Without probing, report only how much of M's rows the list measures:
+	 * that decides between the two orientations (see rjs_group_compute), so
+	 * only the winner needs to be probed.
+	 */
+	if (!probe_it)
+	{
+		res->measured = avail > 0.0 ? Min(mass_passing / avail, 1.0) : 0.0;
+		return true;
+	}
+
 	if (use_scan)
 	{
 		List	   *mtests[RJS_MAX_GROUP];
@@ -3947,6 +4155,10 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 		return false;
 	}
 	probe.nexcluded = nexcluded;
+	probe.mcv_mass = 0.0;
+	for (int it = 0; it < mcv->nitems; it++)
+		probe.mcv_mass += mcv->items[it].frequency;
+	probe.mcv_mass = Max(probe.mcv_mass - mass_excluded, 0.0);
 
 	ndPc = rjs_subset_ndistinct(ndP, relP->tuples, plan.const_sel);
 
@@ -3958,7 +4170,7 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 										 ndP, ndPc, ndPc, nullP,
 										 relP->tuples * plan.const_sel,
 										 tested != NIL ? same_sel : 1.0,
-										 true);
+										 true, &res->tail_share);
 	res->measured = avail > 0.0 ? Min(mass_passing / avail, 1.0) : 0.0;
 	res->statoid = stat->statOid;
 	res->indexoid = plan.index->indexoid;
@@ -3968,8 +4180,13 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	res->ndM = ndMeff;
 	res->ndP = ndP;
 	res->counted = probe.counted;
-	res->meanrows = probe.counted ? probe.count_sum / probe.nfound : 0.0;
+	res->meanrows = probe.counted ? probe.count_sum / probe.ncounted : 0.0;
+	res->minrows = probe.count_min;
+	res->maxrows = probe.count_max;
 	res->ncapped = probe.ncapped;
+	res->ncounted = probe.ncounted;
+	res->nsampled = probe.nsampled;
+	res->nlive = probe.nlive;
 
 	elog(DEBUG1, "pg_refjoinsel: group inputs: mass_probed %g mass_found %g nexcluded %d mass_excluded %g mass_passing %g same_sel %g nongroup_sel %g avail %g minfreq %g ndM %g ndP %g ndPc %g nullP %g measured %g selec %g",
 		 probe.mass_probed, probe.mass_found, probe.nexcluded, mass_excluded,
@@ -4032,10 +4249,46 @@ rjs_group_compute(PlannerInfo *root, RjsCand *cands, int k,
 									   ALLOCSET_DEFAULT_SIZES);
 		oldcxt = MemoryContextSwitchTo(tmpcxt);
 
+		/*
+		 * First see which orientations apply and how much of M each list
+		 * measures, without touching P.  Probing (and counting) is the
+		 * expensive part: do it for the winner only, and for the other
+		 * orientation only on a tie or if the winner's probes fail.
+		 */
 		memset(&res1, 0, sizeof(res1));
 		memset(&res2, 0, sizeof(res2));
-		ok1 = rjs_group_oriented(root, cands, k, true, &res1, &reason1);
-		ok2 = rjs_group_oriented(root, cands, k, false, &res2, &reason2);
+		ok1 = rjs_group_oriented(root, cands, k, true, false, &res1, &reason1);
+		ok2 = rjs_group_oriented(root, cands, k, false, false, &res2, &reason2);
+		if (ok1 && ok2 && fabs(res1.measured - res2.measured) >= 1e-9)
+		{
+			bool		first_is_1 = res1.measured > res2.measured;
+
+			if (first_is_1)
+			{
+				ok1 = rjs_group_oriented(root, cands, k, true, true,
+										 &res1, &reason1);
+				ok2 = !ok1 &&
+					rjs_group_oriented(root, cands, k, false, true,
+									   &res2, &reason2);
+			}
+			else
+			{
+				ok2 = rjs_group_oriented(root, cands, k, false, true,
+										 &res2, &reason2);
+				ok1 = !ok2 &&
+					rjs_group_oriented(root, cands, k, true, true,
+									   &res1, &reason1);
+			}
+		}
+		else
+		{
+			if (ok1)
+				ok1 = rjs_group_oriented(root, cands, k, true, true,
+										 &res1, &reason1);
+			if (ok2)
+				ok2 = rjs_group_oriented(root, cands, k, false, true,
+										 &res2, &reason2);
+		}
 
 		MemoryContextSwitchTo(oldcxt);
 		MemoryContextDelete(tmpcxt);
@@ -4087,7 +4340,13 @@ rjs_group_compute(PlannerInfo *root, RjsCand *cands, int k,
 		rjs_logrec.nfound = best->nfound;
 		rjs_logrec.counted = best->counted;
 		rjs_logrec.meanrows = best->meanrows;
+		rjs_logrec.minrows = best->minrows;
+		rjs_logrec.maxrows = best->maxrows;
 		rjs_logrec.ncapped = best->ncapped;
+		rjs_logrec.ncounted = best->ncounted;
+		rjs_logrec.nsampled = best->nsampled;
+		rjs_logrec.nlive = best->nlive;
+		rjs_logrec.tail_share = best->tail_share;
 
 		if (rjs_trace)
 		{
@@ -4143,6 +4402,7 @@ rjs_group_selectivity(PlannerInfo *root, RjsCand *cands, int k,
 	RjsCache   *cache = rjs_get_cache(root);
 	RjsGroupKey key;
 	RjsGroupEntry *entry;
+	RjsLogRec	saved_logrec;
 	bool		found;
 	bool		applied;
 	Selectivity result = 0.0;
@@ -4171,6 +4431,7 @@ rjs_group_selectivity(PlannerInfo *root, RjsCand *cands, int k,
 		return entry->applied;
 	}
 
+	saved_logrec = rjs_logrec;
 	memset(&rjs_logrec, 0, sizeof(rjs_logrec));
 	applied = rjs_group_compute(root, cands, k, &result);
 
@@ -4203,6 +4464,7 @@ rjs_group_selectivity(PlannerInfo *root, RjsCand *cands, int k,
 		rjs_log_estimate(root, "group", vars1, vars2, k, applied, result,
 						 applied ? standard : -1.0);
 	}
+	rjs_logrec = saved_logrec;
 
 	*selec = result;
 	return applied;
@@ -4548,37 +4810,6 @@ pg_refjoinsel_restrict(PG_FUNCTION_ARGS)
 }
 
 /*
- * Remember the queryId of the statement being planned, for the log lines.
- * Planning can nest (a function evaluated while planning runs queries of
- * its own), hence the save and restore.
- */
-static PlannedStmt *
-rjs_planner(Query *parse, const char *query_string, int cursorOptions,
-			ParamListInfo boundParams)
-{
-	int64		save_queryid = rjs_cur_queryid;
-	PlannedStmt *result;
-
-	rjs_cur_queryid = parse->queryId;
-	PG_TRY();
-	{
-		if (rjs_prev_planner_hook)
-			result = rjs_prev_planner_hook(parse, query_string, cursorOptions,
-										   boundParams);
-		else
-			result = standard_planner(parse, query_string, cursorOptions,
-									  boundParams);
-	}
-	PG_FINALLY();
-	{
-		rjs_cur_queryid = save_queryid;
-	}
-	PG_END_TRY();
-
-	return result;
-}
-
-/*
  * State of the clause-list detour in this backend: whether it is installed
  * (or why not), and how often it has been called and has estimated
  * something.  Lets one tell "not intercepted" from "declined".
@@ -4708,7 +4939,7 @@ _PG_init(void)
 							"the average. Zero only checks that the value exists.",
 							&rjs_count_limit,
 							1000,
-							0, 1000000,
+							0, 100000,
 							PGC_USERSET,
 							0,
 							NULL, NULL, NULL);
@@ -4717,7 +4948,7 @@ _PG_init(void)
 							 "Reports estimated joins in the server log, with the statement's queryId.",
 							 "\"applied\" logs every join estimated here: the probed table, "
 							 "index or sequential scan, and the selectivity next to the standard one; "
-							 "\"all\" also logs the joins declined, with the reason.",
+							 "\"verbose\" also logs the joins declined, with the reason.",
 							 &rjs_log,
 							 RJS_LOG_OFF,
 							 rjs_log_options,
@@ -4727,8 +4958,6 @@ _PG_init(void)
 
 	MarkGUCPrefixReserved("pg_refjoinsel");
 
-	rjs_prev_planner_hook = planner_hook;
-	planner_hook = rjs_planner;
 
 	if (!rjs_detour_active)
 	{
