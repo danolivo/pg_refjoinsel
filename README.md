@@ -212,6 +212,29 @@ the list to the original function.
   described above, as if its operator were attached. This also covers a
   relation joined to several others in one step (`r.a = s.a AND r.b =
   t.b`).
+* **Small table read, its values looked up.** Before any MCV list is
+  used, a side that is a temporary table of the session (or any table with
+  `pg_refjoinsel.scan_permanent = on`) of at most
+  `pg_refjoinsel.scan_max_pages` pages is read under the planner's snapshot,
+  with the query's simple conditions on it applied, if the other side has a
+  usable btree index. Its own distinct join values (combinations, for a
+  group) are looked up in that index, at most `pg_refjoinsel.max_probes` of
+  them, chosen at random if there are more, and the rows behind each are
+  counted. The join size per row of the small table is the frequency-weighted
+  mean of the counts, scaled to all of it when only a sample was looked up,
+  and it is divided by the planner's estimate of the table's rows, so a
+  never-analyzed table is right too. No MCV list is needed on either side:
+  this is the 1C case of a temporary table holding a portion of keys,
+  unique or nearly so, joined to a register. It needs counting
+  (`count_limit > 0`) and a join operator with the same type on both sides
+  that can hash; `pg_refjoinsel.read_values = off` turns it off.
+* **MCV lists on both sides.** With counting on, the per-column path no
+  longer leaves such a pair to `eqjoinsel()`, and the multi-column path no
+  longer declines a probed side with MCV statistics: the found values bring
+  their own counts and the rest what the probed side leaves, so it need not
+  be uniform. Of two lists the one whose partner can be probed or read is
+  used, and of two such the one that covers more of its column.
+  `pg_refjoinsel.both_mcv = off` restores the old rule.
 * **Small probed side without an index.** If the probed side is a
   temporary table of the session with no usable index and at most
   `pg_refjoinsel.scan_max_pages` pages (4 by default), both paths read it
@@ -248,6 +271,8 @@ postmaster, inherited by every backend), `session_preload_libraries` or
 | `pg_refjoinsel.multicolumn` | `on` | Try the multi-column path for groups of clauses. |
 | `pg_refjoinsel.scan_max_pages` | `4` | Largest probed table, in pages (at most 64), that is read instead when it has no usable index. `0` disables reading. |
 | `pg_refjoinsel.scan_permanent` | `off` | Also read permanent tables, not only temporary ones. |
+| `pg_refjoinsel.read_values` | `on` | Read a small table on either side and look its own values up in the other side's index (needs counting). |
+| `pg_refjoinsel.both_mcv` | `on` | Probe one side's MCV list even when the other side has one too (needs counting). |
 
 **This is a prototype for test systems.** It rewrites machine code of the
 running server. **Never put a breakpoint or a uprobe (gdb, `perf probe`,
@@ -337,6 +362,7 @@ the estimate is computed (later uses come from the cache):
 LOG:  pg_refjoinsel: queryid Q: m(k) -> p(k): column via index p_k_idx: probed 32, found 32, rows per found value 700.0 (700..700, 11 counted), tail 68%: selectivity 0.0073, standard 0.0005
 LOG:  pg_refjoinsel: queryid Q: m(a, b) -> p(x, y): group (statistics s_m) via index p_xy: probed N, found F, rows per found value MEAN (MIN..MAX, C at the limit, L of S checked live), tail T%: selectivity S, standard S0
 LOG:  pg_refjoinsel: queryid Q: m(k) -> p(k): column via seqscan of 1 pages, 500 rows, 500 values: looked up L, found F: selectivity S, standard S0
+LOG:  pg_refjoinsel: queryid Q: tt16(k) -> reg(k): column via index reg_sep_k after reading the left side (3 pages, 500 rows, 500 values): probed 32, found 32, rows per found value 30.0 (30..30), tail 94%: selectivity S, standard S0
 LOG:  pg_refjoinsel: queryid Q: m(k) = p(k): column not applied: MCV list on both sides
 ```
 

@@ -51,6 +51,8 @@
 LOAD 'pg_refjoinsel';
 SET pg_refjoinsel.clauselist = on;
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 SET max_parallel_workers_per_gather = 0;
 SHOW pg_refjoinsel.count_limit;
  pg_refjoinsel.count_limit 

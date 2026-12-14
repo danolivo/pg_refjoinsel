@@ -1152,6 +1152,7 @@ SELECT name, setting, min_val, max_val, enumvals, context, vartype
   FROM pg_settings WHERE name LIKE 'pg\_refjoinsel.%' ORDER BY name;
               name               |   setting   | min_val | max_val |         enumvals          |  context  | vartype 
 ---------------------------------+-------------+---------+---------+---------------------------+-----------+---------
+ pg_refjoinsel.both_mcv          | off         |         |         |                           | user      | bool
  pg_refjoinsel.clauselist        | off         |         |         |                           | user      | bool
  pg_refjoinsel.count_limit       | 1000        | 0       | 100000  |                           | user      | integer
  pg_refjoinsel.enable            | on          |         |         |                           | user      | bool
@@ -1159,11 +1160,12 @@ SELECT name, setting, min_val, max_val, enumvals, context, vartype
  pg_refjoinsel.max_prefix_values | 4           | 0       | 64      |                           | user      | integer
  pg_refjoinsel.max_probes        | 32          | 0       | 1000    |                           | user      | integer
  pg_refjoinsel.multicolumn       | on          |         |         |                           | user      | bool
+ pg_refjoinsel.read_values       | off         |         |         |                           | user      | bool
  pg_refjoinsel.scan_max_pages    | 0           | 0       | 64      |                           | user      | integer
  pg_refjoinsel.scan_permanent    | off         |         |         |                           | user      | bool
  pg_refjoinsel.tail              | containment |         |         | {containment,extrapolate} | user      | enum
  pg_refjoinsel.trace             | off         |         |         |                           | user      | bool
-(11 rows)
+(13 rows)
 
 SET pg_refjoinsel.max_probes = -1;
 ERROR:  -1 is outside the valid range for parameter "pg_refjoinsel.max_probes" (0 .. 1000)
@@ -1223,6 +1225,8 @@ SELECT pg_refjoinsel_attach('=(bytea,bytea)');
 
 \c -
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 SET pg_refjoinsel.clauselist = off;
 SET search_path = rjs, public;
 SET pg_refjoinsel.tail = 'sometimes';
@@ -1264,6 +1268,8 @@ SHOW pg_refjoinsel.no_such_parameter;
 ERROR:  unrecognized configuration parameter "pg_refjoinsel.no_such_parameter"
 \c -
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 SET pg_refjoinsel.clauselist = off;
 SET search_path = rjs, public;
 LOAD 'pg_refjoinsel';

@@ -188,6 +188,8 @@ static int	rjs_tail = RJS_TAIL_CONTAINMENT;
 static bool rjs_trace = false;
 static bool rjs_clauselist = true;
 static bool rjs_multicolumn = true;
+static bool rjs_read_values = true;
+static bool rjs_both_mcv = true;
 static int	rjs_log = RJS_LOG_OFF;
 
 
@@ -199,6 +201,7 @@ typedef struct RjsLogRec
 {
 	bool		have_method;	/* the fields below are set */
 	bool		scanned;		/* P was read, not probed through an index */
+	bool		readm;			/* M was read and its values probed */
 	Oid			relM;
 	Oid			relP;
 	int			k;
@@ -2527,6 +2530,191 @@ done:
 	return ok;
 }
 
+/* What reading M and probing its values found, for the log */
+typedef struct RjsReadResult
+{
+	double		nrows;			/* rows of M that pass its conditions */
+	int			nentries;		/* their distinct combinations */
+	BlockNumber nblocks;
+	RjsProbe	probe;			/* the lookups of the sampled combinations */
+	double		tail_share;		/* share of M not probed, extrapolated */
+} RjsReadResult;
+
+/*
+ * Estimate a join from the actual values of a small M instead of its MCV
+ * list: read M (see rjs_scan_build, which applies M's simple conditions),
+ * take its distinct combinations of join values with their numbers of rows,
+ * and look up at most max_probes of them, chosen at random if there are
+ * more, in the index of P described by 'plan', counting the rows behind
+ * each (see rjs_probe_index).
+ *
+ *	 J = sum(freqM(v) * count_P(v)) over the looked-up v, divided by their
+ *		 share of M's rows when only a sample was looked up
+ *
+ * is the number of rows of P's part (fixed by the constants of the index
+ * plan) per row of M.  The planner multiplies the selectivity with its own
+ * estimates of the rows of M and P, so
+ *
+ *	 selec = J * rows_read / est(M's rows under the conditions applied)
+ *			 / (tuplesP * const_sel) / enum_join_sel
+ *
+ * which also corrects the planner's guess for a never-analyzed M.  M's other
+ * conditions are taken to be independent of the join, as the planner takes
+ * them.  'opsM' compare two values of M: the join operators, which must take
+ * the same type on both sides.  'avgrows' is P's average number of rows per
+ * value in the part, or 0 if unknown; it only gives way to a count cut by
+ * count_limit and pulls the mean of the counts that stand for the found
+ * values the budget left uncounted.
+ */
+static bool
+rjs_readm_selectivity(PlannerInfo *root, RelOptInfo *relM, Var **varsM,
+					  Oid *opsM, Oid *colls, int k,
+					  RelOptInfo *relP, RjsIndexPlan *plan, double avgrows,
+					  Selectivity *selec, RjsReadResult *res,
+					  const char **reason)
+{
+	RjsScanSet	set;
+	MemoryContext tmpcxt;
+	MemoryContext oldcxt;
+	RjsScanEntry **entries;
+	Datum	   *values;
+	float4	   *freqs;
+	int			n = 0;
+	int			nsample;
+	double		total = 0.0;
+	double		found_rows;
+	double		sum_rows;
+	double		mean;
+	double		J;
+	double		rowsM;
+	double		rowsP;
+	RjsProbe   *probe = &res->probe;
+	bool		ok = false;
+
+	memset(res, 0, sizeof(RjsReadResult));
+
+	tmpcxt = AllocSetContextCreate(CurrentMemoryContext,
+								   "pg_refjoinsel read",
+								   ALLOCSET_DEFAULT_SIZES);
+	oldcxt = MemoryContextSwitchTo(tmpcxt);
+
+	if (!rjs_scan_prepare(&set, varsM, opsM, colls, k))
+	{
+		*reason = "the operator cannot hash the values of the table read";
+		goto done;
+	}
+	if (!rjs_scan_build(root, relM, &set, reason))
+		goto done;
+	res->nrows = set.nrows;
+	res->nentries = set.nentries;
+	res->nblocks = set.nblocks;
+	if (set.nrows <= 0.0 || set.nentries == 0)
+	{
+		/* Nothing to measure; the table may be filled before execution */
+		*reason = "the table read has no qualifying rows";
+		goto done;
+	}
+
+	entries = (RjsScanEntry **) palloc(sizeof(RjsScanEntry *) * set.nentries);
+	for (int b = 0; b < set.nbuckets; b++)
+		for (RjsScanEntry *e = set.buckets[b]; e != NULL; e = e->next)
+		{
+			entries[n++] = e;
+			total += e->count;
+		}
+	Assert(n == set.nentries);
+	total /= set.nrows;			/* M's rows without a NULL in a join column */
+
+	/*
+	 * A random sample if there are more combinations than probes: a
+	 * partial Fisher-Yates shuffle, seeded by the number of combinations so
+	 * that the same contents give the same plan.
+	 */
+	nsample = Min(n, rjs_max_probes);
+	if (nsample < n)
+	{
+		pg_prng_state prng;
+
+		pg_prng_seed(&prng, UINT64CONST(0x5DEECE66D) ^ (uint64) n);
+		for (int i = 0; i < nsample; i++)
+		{
+			int			j = i + (int) pg_prng_uint64_range(&prng, 0, n - 1 - i);
+			RjsScanEntry *t = entries[i];
+
+			entries[i] = entries[j];
+			entries[j] = t;
+		}
+	}
+
+	values = (Datum *) palloc(sizeof(Datum) * nsample * k);
+	freqs = (float4 *) palloc(sizeof(float4) * nsample);
+	for (int i = 0; i < nsample; i++)
+	{
+		for (int d = 0; d < k; d++)
+			values[i * k + d] = entries[i]->values[d];
+		freqs[i] = entries[i]->count / set.nrows;
+	}
+
+	rjs_probe_index(planner_rt_fetch(relP->relid, root)->relid, plan,
+					values, freqs, nsample, probe);
+	if (probe->nprobed == 0)
+	{
+		*reason = "no value could be probed";
+		goto done;
+	}
+
+	/* As in rjs_compute_selectivity, without a tail of unknown values */
+	found_rows = probe->count_weighted - probe->capped_weighted +
+		Max(probe->capped_weighted, probe->capped_mass * avgrows);
+	sum_rows = probe->count_sum - probe->capped_sum +
+		Max(probe->capped_sum, probe->ncapped * avgrows);
+	if (probe->ncounted > 0)
+		mean = avgrows > 0.0 ?
+			(sum_rows + RJS_COUNT_PRIOR * avgrows) /
+			(probe->ncounted + RJS_COUNT_PRIOR) :
+			sum_rows / probe->ncounted;
+	else
+		mean = Max(avgrows, 1.0);
+	found_rows += (probe->mass_found - probe->mass_counted) * mean;
+
+	if (probe->nprobed == n)
+		J = found_rows;			/* every combination of M was looked up */
+	else
+	{
+		/*
+		 * Scale the sample up to all of M.  If it found nothing, there may
+		 * still be a partner among the rest: allow one row of P for the
+		 * share of M one more looked-up combination would represent.
+		 */
+		J = found_rows / Max(probe->mass_probed, 1e-10) * total;
+		if (probe->nfound == 0)
+			J = total / (probe->nprobed + 1);
+		res->tail_share = 1.0 - probe->mass_probed / Max(total, 1e-10);
+	}
+
+	/* The planner's estimates of the rows these numbers relate to */
+	rowsM = relM->tuples;
+	if (set.applied != NIL)
+		rowsM *= clauselist_selectivity(root, set.applied, 0, JOIN_INNER, NULL);
+	rowsM = clamp_row_est(rowsM);
+	rowsP = Max(relP->tuples * plan->const_sel, 1.0);
+
+	*selec = J * set.nrows / rowsM / rowsP;
+	if (plan->enum_join_sel > 0.0)
+		*selec /= plan->enum_join_sel;
+	CLAMP_PROBABILITY(*selec);
+
+	elog(DEBUG1, "pg_refjoinsel: read inputs: rows %g (planner %g) combinations %d probed %d found %d counted %d found_rows %g J %g rowsP %g enum_join_sel %g selec %g",
+		 set.nrows, rowsM, n, probe->nprobed, probe->nfound, probe->ncounted,
+		 found_rows, J, rowsP, plan->enum_join_sel, *selec);
+	ok = true;
+
+done:
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(tmpcxt);
+	return ok;
+}
+
 static void
 rjs_trace_skip(PlannerInfo *root, Var *var1, Var *var2, const char *reason)
 {
@@ -2540,6 +2728,58 @@ rjs_trace_skip(PlannerInfo *root, Var *var1, Var *var2, const char *reason)
 					get_rel_name(relid2),
 					get_attname(relid2, var2->varattno, false),
 					reason)));
+}
+
+/*
+ * Can the side 'vardataP' be probed through an index with "nodeP opnoP
+ * value", or read instead?
+ */
+static bool
+rjs_partner_reachable(PlannerInfo *root, VariableStatData *vardataP,
+					  Node *nodeP, Oid opnoP, Oid collation,
+					  Index partner_relid)
+{
+	RjsIndexPlan plan;
+
+	if (!OidIsValid(opnoP) || !rjs_rel_is_probeable(root, vardataP->rel))
+		return false;
+	return rjs_choose_index(root, vardataP->rel, nodeP, opnoP, collation,
+							partner_relid, &plan) ||
+		rjs_scan_allowed(root, vardataP->rel);
+}
+
+/* Total frequency of a column's MCV list */
+static double
+rjs_mcv_mass(VariableStatData *vardata)
+{
+	AttStatsSlot sslot;
+	double		mass = 0.0;
+
+	if (HeapTupleIsValid(vardata->statsTuple) &&
+		get_attstatsslot(&sslot, vardata->statsTuple, STATISTIC_KIND_MCV,
+						 InvalidOid, ATTSTATSSLOT_NUMBERS))
+	{
+		for (int i = 0; i < sslot.nnumbers; i++)
+			mass += sslot.numbers[i];
+		free_attstatsslot(&sslot);
+	}
+	return mass;
+}
+
+/* Copy the probe figures into a log record */
+static void
+rjs_log_probe(RjsLogRec *r, const RjsProbe *probe)
+{
+	r->nprobed = probe->nprobed;
+	r->nfound = probe->nfound;
+	r->counted = probe->counted;
+	r->meanrows = probe->counted ? probe->count_sum / probe->ncounted : 0.0;
+	r->minrows = probe->count_min;
+	r->maxrows = probe->count_max;
+	r->ncapped = probe->ncapped;
+	r->ncounted = probe->ncounted;
+	r->nsampled = probe->nsampled;
+	r->nlive = probe->nlive;
 }
 
 /*
@@ -2613,13 +2853,123 @@ rjs_compute(PlannerInfo *root, Oid opno, Oid collation,
 		goto cleanup;
 	}
 
+	/*
+	 * A small temporary table on either side is read, and its own values are
+	 * looked up in the other side's index (see rjs_readm_selectivity): that
+	 * needs no MCV list anywhere.  If neither side can be estimated this way,
+	 * the MCV list of one side is probed as before.
+	 */
+	if (rjs_read_values && rjs_count_limit > 0 && rjs_max_probes > 0 &&
+		rjs_eclass_allows(root, var1, var2))
+	{
+		Oid			lefttype;
+		Oid			righttype;
+
+		op_input_types(opno, &lefttype, &righttype);
+		for (int side = 1; side <= 2 && lefttype == righttype; side++)
+		{
+			VariableStatData *vdM = side == 1 ? &vardata1 : &vardata2;
+			VariableStatData *vdP = side == 1 ? &vardata2 : &vardata1;
+			Var		   *vM = side == 1 ? var1 : var2;
+			Var		   *vP = side == 1 ? var2 : var1;
+			Node	   *nP = side == 1 ? node2 : node1;
+			Oid			opP = side == 1 ? get_commutator(opno) : opno;
+			Oid			opsM[1] = {opno};
+			RjsReadResult rres;
+			double		avgrows = 0.0;
+			const char *rreason = NULL;
+
+			if (!OidIsValid(opP) ||
+				!rjs_rel_is_probeable(root, vdP->rel) ||
+				!rjs_scan_allowed(root, vdM->rel) ||
+				!rjs_choose_index(root, vdP->rel, nP, opP, collation,
+								  vdM->rel->relid, &plan))
+				continue;
+
+			ndP = get_variable_numdistinct(vdP, &isdefaultP);
+			if (!isdefaultP)
+			{
+				double		rowsPc = vdP->rel->tuples * plan.const_sel;
+
+				avgrows = (1.0 - rjs_nullfrac(vdP)) /
+					Max(rjs_subset_ndistinct(ndP, vdP->rel->tuples,
+											 plan.const_sel), 1.0) *
+					rowsPc;
+			}
+
+			if (!rjs_readm_selectivity(root, vdM->rel, &vM, opsM, &collation,
+									   1, vdP->rel, &plan, avgrows,
+									   selec, &rres, &rreason))
+			{
+				reason = rreason;
+				continue;
+			}
+
+			applied = true;
+			rjs_logrec.have_method = true;
+			rjs_logrec.readm = true;
+			rjs_logrec.relM = planner_rt_fetch(vM->varno, root)->relid;
+			rjs_logrec.relP = planner_rt_fetch(vP->varno, root)->relid;
+			rjs_logrec.k = 1;
+			rjs_logrec.attnoM[0] = vM->varattno;
+			rjs_logrec.attnoP[0] = vP->varattno;
+			rjs_logrec.indexoid = plan.index->indexoid;
+			rjs_log_probe(&rjs_logrec, &rres.probe);
+			rjs_logrec.pages = rres.nblocks;
+			rjs_logrec.rows = rres.nrows;
+			rjs_logrec.nentries = rres.nentries;
+			rjs_logrec.tail_share = rres.tail_share;
+			if (rjs_trace)
+				ereport(NOTICE,
+						(errmsg("pg_refjoinsel: %s.%s read (%u pages, %.0f rows, %d values), looked up in index %s: probed %d, found %d",
+								get_rel_name(rjs_logrec.relM),
+								get_attname(rjs_logrec.relM, vM->varattno, false),
+								rres.nblocks, rres.nrows, rres.nentries,
+								get_rel_name(plan.index->indexoid),
+								rres.probe.nprobed, rres.probe.nfound)));
+			goto cleanup;
+		}
+	}
+
 	have_mcv1 = rjs_has_mcv(&vardata1);
 	have_mcv2 = rjs_has_mcv(&vardata2);
-	if (have_mcv1 == have_mcv2)
+	if (!have_mcv1 && !have_mcv2)
 	{
-		/* eqjoinsel() matches the two lists itself, or has nothing to use */
-		reason = have_mcv1 ? "MCV list on both sides" : "no MCV list";
+		/* eqjoinsel() has nothing to use either */
+		if (reason == NULL)
+			reason = "no MCV list";
 		goto cleanup;
+	}
+	if (have_mcv1 && have_mcv2)
+	{
+		/*
+		 * eqjoinsel() matches the two lists itself.  With counts we no
+		 * longer take P to be uniform, so one list can still be probed: the
+		 * one on the side whose partner can be looked up or read, and of
+		 * two such the list that covers more of its column.
+		 */
+		bool		ok1;
+		bool		ok2;
+
+		if (rjs_count_limit <= 0 || !rjs_both_mcv)
+		{
+			reason = "MCV list on both sides";
+			goto cleanup;
+		}
+		ok1 = rjs_partner_reachable(root, &vardata2, node2,
+									get_commutator(opno), collation,
+									vardata1.rel->relid);
+		ok2 = rjs_partner_reachable(root, &vardata1, node1, opno,
+									collation, vardata2.rel->relid);
+		if (!ok1 && !ok2)
+		{
+			reason = "no usable index";
+			goto cleanup;
+		}
+		if (ok1 && ok2)
+			ok1 = rjs_mcv_mass(&vardata1) >= rjs_mcv_mass(&vardata2);
+		have_mcv1 = ok1;
+		have_mcv2 = !ok1;
 	}
 
 	if (have_mcv1)
@@ -2983,8 +3333,13 @@ rjs_log_estimate(PlannerInfo *root, const char *path, Var **vars1,
 		{
 			char	   *idxname = get_rel_name(r->indexoid);
 
-			appendStringInfo(&buf, " via index %s: probed %d, found %d",
-							 idxname ? idxname : "?", r->nprobed, r->nfound);
+			if (r->readm)
+				appendStringInfo(&buf, " via index %s after reading the left side (%u pages, %.0f rows, %d values): probed %d, found %d",
+								 idxname ? idxname : "?", r->pages, r->rows,
+								 r->nentries, r->nprobed, r->nfound);
+			else
+				appendStringInfo(&buf, " via index %s: probed %d, found %d",
+								 idxname ? idxname : "?", r->nprobed, r->nfound);
 			if (r->counted)
 			{
 				appendStringInfo(&buf, ", rows per found value %.1f (%.0f..%.0f",
@@ -3624,6 +3979,7 @@ typedef struct RjsGroupResult
 	double		ndP;
 	bool		ndM_product;	/* ndM is the product of per-column numbers */
 	bool		scanned;		/* P was read instead of probed */
+	bool		readm;			/* M was read and its values probed */
 	double		scanrows;		/* ... its rows that pass its conditions */
 	BlockNumber scanpages;
 	int			scanentries;	/* ... its distinct combinations */
@@ -3720,6 +4076,90 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	{
 		*reason = "the probed side is not a plain table";
 		return false;
+	}
+
+	/*
+	 * A small temporary M is read and its own combinations are looked up
+	 * (see rjs_readm_selectivity): no statistics of M needed, and they
+	 * measure all of M.  A single clause is left to the per-column path,
+	 * which does the same.  If the read fails, M's MCV list is used below.
+	 */
+	if (k >= 2 && rjs_read_values && rjs_count_limit > 0 &&
+		rjs_max_probes > 0 && rjs_scan_allowed(root, relM))
+	{
+		Oid			opsM[RJS_MAX_GROUP];
+		bool		same = true;
+
+		for (int i = 0; i < k && same; i++)
+		{
+			Oid			lefttype;
+			Oid			righttype;
+
+			op_input_types(cands[i].opno, &lefttype, &righttype);
+			same = (lefttype == righttype);
+			opsM[i] = cands[i].opno;
+		}
+		if (same &&
+			rjs_choose_group_index(root, relP, nodesP, opsP, colls, k, &plan))
+		{
+			RjsReadResult rres;
+			double		avgrows = 0.0;
+			double		ndPr;
+			const char *rreason = NULL;
+
+			if (!probe_it)
+			{
+				res->measured = 1.0;
+				return true;
+			}
+
+			if (rjs_joint_ndistinct(root, relP, false, varsP, k, &ndPr))
+			{
+				double		notnullP = 1.0;
+
+				for (int i = 0; i < k; i++)
+				{
+					VariableStatData vardata;
+
+					examine_variable(root, (Node *) varsP[i], 0, &vardata);
+					notnullP *= 1.0 - rjs_nullfrac(&vardata);
+					ReleaseVariableStats(vardata);
+				}
+				avgrows = notnullP /
+					Max(rjs_subset_ndistinct(ndPr, relP->tuples,
+											 plan.const_sel), 1.0) *
+					relP->tuples * plan.const_sel;
+			}
+
+			if (rjs_readm_selectivity(root, relM, varsM, opsM, colls, k,
+									  relP, &plan, avgrows, &res->selec,
+									  &rres, &rreason))
+			{
+				res->measured = 1.0;
+				res->statoid = InvalidOid;
+				res->indexoid = plan.index->indexoid;
+				res->scanned = false;
+				res->readm = true;
+				res->scanrows = rres.nrows;
+				res->scanpages = rres.nblocks;
+				res->scanentries = rres.nentries;
+				res->nprobed = rres.probe.nprobed;
+				res->nfound = rres.probe.nfound;
+				res->counted = rres.probe.counted;
+				res->meanrows = rres.probe.counted ?
+					rres.probe.count_sum / rres.probe.ncounted : 0.0;
+				res->minrows = rres.probe.count_min;
+				res->maxrows = rres.probe.count_max;
+				res->ncapped = rres.probe.ncapped;
+				res->ncounted = rres.probe.ncounted;
+				res->nsampled = rres.probe.nsampled;
+				res->nlive = rres.probe.nlive;
+				res->tail_share = rres.tail_share;
+				res->ndM = rres.nentries;
+				res->ndP = ndPr;
+				return true;
+			}
+		}
 	}
 
 	/* The MCV statistics with the fewest columns that covers the group */
@@ -3829,9 +4269,12 @@ rjs_group_oriented(PlannerInfo *root, RjsCand *cands, int k, bool m_is_1,
 	 * if it has MCV statistics on the columns, or a per-column MCV list on
 	 * every one of them: a combination is never more frequent than any of
 	 * its values, so one column without a list rules heavy combinations
-	 * out.  A unique index makes P uniform anyway.
+	 * out.  A unique index makes P uniform anyway.  With counts the formula
+	 * no longer takes P to be uniform: the found combinations bring their
+	 * own rows and the rest what P leaves (see rjs_compute_selectivity), so
+	 * the rule holds only without them.
 	 */
-	if (!use_scan &&
+	if (!use_scan && (rjs_count_limit <= 0 || !rjs_both_mcv) &&
 		(rjs_rel_has_mcv_stats(relP, false, varsP, k) ||
 		 rjs_all_columns_have_mcv(root, varsP, k)) &&
 		!rjs_has_unique_index(relP, varsP, k))
@@ -4323,6 +4766,7 @@ rjs_group_compute(PlannerInfo *root, RjsCand *cands, int k,
 
 		rjs_logrec.have_method = true;
 		rjs_logrec.scanned = best->scanned;
+		rjs_logrec.readm = best->readm;
 		rjs_logrec.relM = planner_rt_fetch(best->varsM[0]->varno, root)->relid;
 		rjs_logrec.relP = planner_rt_fetch(best->varsP[0]->varno, root)->relid;
 		rjs_logrec.k = k;
@@ -4943,6 +5387,26 @@ _PG_init(void)
 							PGC_USERSET,
 							0,
 							NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pg_refjoinsel.read_values",
+							 "Reads a small table on either side of a join and looks its own values up in the other side's index.",
+							 "Applies to tables that may be read instead of probed (see scan_max_pages and scan_permanent), "
+							 "with counting on; no MCV list is needed.",
+							 &rjs_read_values,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pg_refjoinsel.both_mcv",
+							 "Probes one side's MCV list even when the other side has one too.",
+							 "With counting on, the probed side is no longer taken to be uniform, so the "
+							 "join need not be left to eqjoinsel().",
+							 &rjs_both_mcv,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
 
 	DefineCustomEnumVariable("pg_refjoinsel.log",
 							 "Reports estimated joins in the server log, with the statement's queryId.",

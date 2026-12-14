@@ -16,6 +16,8 @@
 -- Messages are shown in terse form (no CONTEXT lines).
 \set ECHO none
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 -- these tests cover the operator estimators; the detour has tests of its own
 SET pg_refjoinsel.clauselist = off;
 SET client_min_messages = warning;
@@ -531,6 +533,8 @@ DROP ROLE regress_rjs_user;
 SELECT pg_refjoinsel_attach('=(bytea,bytea)');
 \c -
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 SET pg_refjoinsel.clauselist = off;
 SET search_path = rjs, public;
 SET pg_refjoinsel.tail = 'sometimes';
@@ -545,6 +549,8 @@ SHOW pg_refjoinsel.max_prefix_values;
 SHOW pg_refjoinsel.no_such_parameter;
 \c -
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 SET pg_refjoinsel.clauselist = off;
 SET search_path = rjs, public;
 LOAD 'pg_refjoinsel';

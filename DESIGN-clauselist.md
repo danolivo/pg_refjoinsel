@@ -393,6 +393,48 @@ matters only at large statistics targets. Both are left for later. A
 generic plan keeps the selectivity from P's contents at planning time: DML
 on a temporary table does not invalidate it.
 
+## 4b. Reading a small side and looking its values up
+
+An MCV list describes a column statistically; a temporary table of a few
+pages can simply be read. If one side M is such a table (same conditions as
+for 4a: a temporary table of this session or any table with
+`scan_permanent`, at most `scan_max_pages` pages, not in parallel mode, a
+snapshot to read with) and the other side P has a usable btree index (4 and
+`rjs_choose_index`), `rjs_readm_selectivity` reads M with its simple
+conditions applied (`rjs_scan_build`) and collects its distinct combinations
+of join values with their numbers of rows. At most `max_probes` of them,
+chosen by a partial Fisher-Yates shuffle seeded by the number of
+combinations, are looked up in P's index with counting (`rjs_probe_index`):
+
+```
+freq_v   = rows of M with combination v / rows of M read
+J        = sum(freq_v * count_v) over the looked-up v        rows of P per row of M
+           / (their total frequency) * (frequency of all non-NULL combinations)
+           when only a sample was looked up; if the sample found nothing,
+           one row for one more looked-up combination
+selec    = J * rows read / est(M rows under the conditions applied)
+           / (tuplesP * const_sel) / enum_join_sel
+```
+
+Capped counts and found values left uncounted by the budget are handled as
+in 4 (Counts), with P's average when its number of distinct values is known.
+Nothing about the values outside M is assumed: they are all there. The
+operators must take one type on both sides (they also compare M's values
+among themselves) and be hashable. The per-column path tries it first, M on
+either side; the multi-column path tries it first for groups of two or more
+clauses, and it counts as measuring all of M when the orientations are
+compared. If the read fails (no rows, wide keys), the MCV paths follow.
+
+## 4c. MCV lists on both sides
+
+The rule that left a pair with MCV lists on both sides to `eqjoinsel()`, and
+that declined a group whose probed side has MCV statistics, came from the
+formula taking P to be uniform. Counting removes that: found values bring
+their own counts, and the values outside M's list get what P leaves once
+they are taken out. So with `count_limit > 0` and `both_mcv = on` the pair is
+estimated: M is the side whose partner can be probed or read; if both can,
+the one whose list has the larger total frequency.
+
 ## 5. Consistency
 
 For a parameterized path on R with the outer side O, the rows per probe are
@@ -432,6 +474,8 @@ Known limits of the consistency:
 | `pg_refjoinsel.multicolumn` | on | try the multi-column path |
 | `pg_refjoinsel.scan_max_pages` | 4 | read a probed side without a usable index if it has at most this many pages (0: never, at most 64) |
 | `pg_refjoinsel.scan_permanent` | off | read permanent tables too, not only temporary ones |
+| `pg_refjoinsel.read_values` | on | read a small side and look its values up in the other's index (4b) |
+| `pg_refjoinsel.both_mcv` | on | estimate pairs with MCV lists on both sides (4c) |
 | `pg_refjoinsel.count_limit` | 1000 | index entries counted per found value (0: existence only, at most 100000) |
 | `pg_refjoinsel.log` | off | `applied` / `verbose`: one LOG line per estimate with the queryId (superuser) |
 

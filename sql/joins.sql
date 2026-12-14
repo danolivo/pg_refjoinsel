@@ -15,6 +15,8 @@
 -- Messages are shown in terse form (no CONTEXT lines).
 \set ECHO none
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 -- these tests cover the operator estimators; the detour has tests of its own
 SET pg_refjoinsel.clauselist = off;
 SET client_min_messages = warning;

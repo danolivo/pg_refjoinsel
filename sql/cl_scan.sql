@@ -101,6 +101,8 @@ END $$;
 LOAD 'pg_refjoinsel';
 SET pg_refjoinsel.clauselist = on;
 SET max_parallel_workers_per_gather = 0;
+-- the values of a small table read and looked up are tested in cl_read
+SET pg_refjoinsel.read_values = off;
 
 --
 -- big (10000 rows, ANALYZE reads all of it):
@@ -168,6 +170,8 @@ SELECT chk('SELECT * FROM big b JOIN keys40 t ON b.k = t.k', 3000) AS analyzed,
 -- scan_max_pages = 0: the old behavior, no usable index, eqjoinsel:
 --   10000 * 40 / max(7040, 40) = 56.8
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 CALL trace('SELECT * FROM big b JOIN keys40 t ON b.k = t.k');
 SELECT chk('SELECT * FROM big b JOIN keys40 t ON b.k = t.k', 57) AS scan_off;
 RESET pg_refjoinsel.scan_max_pages;
@@ -306,6 +310,8 @@ CALL trace('SELECT * FROM big b JOIN tnull t ON b.k = t.k WHERE t.k IS NOT NULL'
 SELECT chk('SELECT * FROM big b JOIN tnull t ON b.k = t.k', 1000) AS nulls,
        chk('SELECT * FROM big b JOIN tnull t ON b.k = t.k WHERE t.k IS NOT NULL', 1000) AS not_null;
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 SELECT chk('SELECT * FROM big b JOIN tnull t ON b.k = t.k', 14) AS scan_off;
 RESET pg_refjoinsel.scan_max_pages;
 

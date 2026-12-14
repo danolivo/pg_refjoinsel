@@ -23,6 +23,8 @@ RESET client_min_messages;
 CREATE DATABASE regress_rjs_cl_utf8 TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C';
 \c regress_rjs_cl_utf8
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 \set VERBOSITY terse
 LOAD 'pg_refjoinsel';
 SET pg_refjoinsel.clauselist = on;
@@ -109,4 +111,6 @@ SELECT est('SELECT * FROM m JOIN p ON m.a = p.x COLLATE ignore_case AND m.b = p.
 
 \c :regression_db
 SET pg_refjoinsel.scan_max_pages = 0;
+SET pg_refjoinsel.read_values = off;
+SET pg_refjoinsel.both_mcv = off;
 DROP DATABASE regress_rjs_cl_utf8;
