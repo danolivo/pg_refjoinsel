@@ -250,7 +250,7 @@ the floor are the same as in `main`.
 **Counts.** Without counts every partner brings `(1 - nullP) / ndP_c` of
 P's part, its average. With `pg_refjoinsel.count_limit > 0` a probe that
 finds its value counts the index entries for it (all enumerated
-combinations, no heap checks after the first visible tuple), and both paths
+combinations, entries on pages that are not all-visible sampled in the heap), and both paths
 use
 
 ```

@@ -323,7 +323,7 @@ Other things to know before attaching an operator:
 | `pg_refjoinsel.max_probes` | `32` | Maximum number of MCV values looked up per pair of columns. `0` disables probing. |
 | `pg_refjoinsel.max_prefix_values` | `4` | Maximum number of value combinations tried for the leading index columns that are bound by a join clause rather than a constant. `0` requires constants. The worst case for one pair of columns is `max_probes * max_prefix_values` index descents. |
 | `pg_refjoinsel.tail` | `containment` | How to estimate the values that were not probed. `containment` keeps the planner's assumption that the smaller set of values is contained in the larger one. `extrapolate` additionally limits the matching fraction to `(found + 1) / (probed + 1)`, provided at least 10 values were probed. |
-| `pg_refjoinsel.count_limit` | `1000` | Maximum number of index entries counted per found value (at most 1000000). `0` only checks that the value exists, and every partner brings the average number of rows. |
+| `pg_refjoinsel.count_limit` | `1000` | Maximum number of index entries counted per found value (at most 100000). `0` only checks that the value exists, and every partner brings the average number of rows. |
 | `pg_refjoinsel.trace` | `off` | Emits a `NOTICE` for every pair of columns that was considered: the index used and the number of values probed and found, or the reason the refinement was not applied. |
 | `pg_refjoinsel.log` | `off` | Reports estimates in the server log, one `LOG` line each, with the queryId of the statement (as in `pg_stat_statements`). `applied`: every join estimated here. `verbose`: also the ones declined, with the reason. Superuser only. See below. |
 
